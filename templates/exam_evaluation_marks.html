@@ -16,7 +16,7 @@
     <div class="alert alert-info small marks-hint">
         <i class="fas fa-lightbulb me-2"></i>
         A new sheet starts with <strong>4 questions</strong> for undergraduate (Max 10) and <strong>3 questions</strong> for postgraduate (Max 12.5). Change Max if a question is worth something else.
-        For a, b, c… allocate per part — the question badge shows the total.
+        For a, b, c… set the Max of every sub-part in one step. The question badge shows the total.
         Over-allocation is highlighted and cannot be saved. Student ID is editable only in Scrutinizer mode.
     </div>
 
@@ -346,6 +346,9 @@
     font-weight: 600;
     color: var(--marks-ink);
     white-space: nowrap;
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
 }
 .question-allocated-total.is-empty { color: var(--marks-muted); font-weight: 500; }
 
@@ -436,6 +439,28 @@
 .code-cell .input-group { width: 100%; flex-wrap: nowrap; }
 .code-cell .remove-student { padding-left: 0.45rem; padding-right: 0.45rem; }
 </style>
+
+<div class="modal fade" id="subpartAllocModal" tabindex="-1" aria-labelledby="subpartAllocTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="subpartAllocTitle">Allocated marks for sub-parts</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p class="small text-muted mb-3" id="subpartAllocHint">Enter the maximum marks for every sub-part. Add as many as you need (a, b, c, d…).</p>
+                <div id="subpartAllocRows"></div>
+                <button type="button" class="btn btn-sm btn-outline-primary mt-1" id="subpartAllocAdd">
+                    <i class="fas fa-plus me-1"></i>Add sub-part
+                </button>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" id="subpartAllocSave">OK</button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <script>
 (function() {
@@ -1522,6 +1547,162 @@
         addStudentRow({});
     }
 
+    let subpartDraft = [];
+    let subpartDialogQuestion = null;
+
+    function escapeAttr(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;');
+    }
+
+    function nextSubpartLabel(parts) {
+        const used = new Set(parts.map(part => String(part.label || '').trim().toLowerCase()));
+        for (let i = 0; i < 26; i += 1) {
+            const letter = String.fromCharCode(97 + i);
+            if (!used.has(letter)) {
+                return letter;
+            }
+        }
+        return `part ${parts.length + 1}`;
+    }
+
+    function readSubpartDraftFromDom() {
+        document.querySelectorAll('.subpart-draft-label').forEach(input => {
+            const part = subpartDraft[Number(input.dataset.index)];
+            if (part) {
+                part.label = input.value;
+            }
+        });
+        document.querySelectorAll('.subpart-draft-allocated').forEach(input => {
+            const part = subpartDraft[Number(input.dataset.index)];
+            if (part) {
+                part.allocated = input.value;
+            }
+        });
+    }
+
+    function renderSubpartDraft() {
+        const host = document.getElementById('subpartAllocRows');
+        if (!host) {
+            return;
+        }
+        host.innerHTML = '';
+        subpartDraft.forEach((part, index) => {
+            const row = document.createElement('div');
+            row.className = 'd-flex align-items-center gap-2 mb-2';
+            row.innerHTML = `
+                <label class="small text-muted mb-0" style="width: 4.5rem;">Sub-part</label>
+                <input type="text" class="form-control form-control-sm subpart-draft-label" data-index="${index}" value="${escapeAttr(part.label)}" style="max-width: 5.5rem;" aria-label="Sub-part label">
+                <label class="small text-muted mb-0">Max</label>
+                <input type="number" step="0.5" min="0" class="form-control form-control-sm subpart-draft-allocated" data-index="${index}" value="${escapeAttr(formatAllocatedDisplay(part.allocated))}" aria-label="Allocated marks for ${escapeAttr(part.label)}">
+                <button type="button" class="btn btn-sm btn-outline-danger subpart-draft-remove" data-index="${index}" ${subpartDraft.length < 2 ? 'disabled' : ''} title="Remove sub-part"><i class="fas fa-times"></i></button>
+            `;
+            host.appendChild(row);
+        });
+        host.querySelectorAll('.subpart-draft-remove').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (subpartDraft.length < 2) {
+                    return;
+                }
+                readSubpartDraftFromDom();
+                subpartDraft.splice(Number(btn.dataset.index), 1);
+                renderSubpartDraft();
+            });
+        });
+    }
+
+    function openSubpartAllocationDialog(question, addNew) {
+        subpartDialogQuestion = question;
+        const hint = document.getElementById('subpartAllocHint');
+        if (hint) {
+            hint.textContent = `Enter the maximum marks for every sub-part of ${question.label}. Add as many as you need (a, b, c, d…).`;
+        }
+        subpartDraft = question.parts.map(part => ({
+            id: part.id,
+            label: (addNew && question.parts.length === 1 && part.label === 'Marks') ? 'a' : part.label,
+            allocated: isAllocatedSet(part) ? part.allocated : defaultAllocated,
+        }));
+        if (addNew) {
+            subpartDraft.push({
+                id: null,
+                label: nextSubpartLabel(subpartDraft),
+                allocated: defaultAllocated,
+            });
+        }
+        renderSubpartDraft();
+        const modalEl = document.getElementById('subpartAllocModal');
+        if (modalEl && window.bootstrap) {
+            window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        }
+    }
+
+    function saveSubpartAllocationDialog() {
+        readSubpartDraftFromDom();
+        const question = subpartDialogQuestion;
+        if (!question) {
+            return;
+        }
+        const seen = new Set();
+        for (const part of subpartDraft) {
+            const label = String(part.label || '').trim();
+            if (!label) {
+                alert('Each sub-part needs a label.');
+                return;
+            }
+            const key = label.toLowerCase();
+            if (seen.has(key)) {
+                alert('Sub-part labels must be different.');
+                return;
+            }
+            seen.add(key);
+            const raw = `${part.allocated ?? ''}`.trim();
+            const number = parseFloat(raw);
+            if (raw === '' || Number.isNaN(number) || number < 0) {
+                alert('Enter allocated marks for every sub-part.');
+                return;
+            }
+        }
+        question.parts = subpartDraft.map(part => ({
+            id: part.id || generateId(`${question.id}-p`),
+            label: String(part.label).trim(),
+            allocated: parseAllocated(part.allocated, defaultAllocated),
+        }));
+        const modalEl = document.getElementById('subpartAllocModal');
+        if (modalEl && window.bootstrap) {
+            const modal = window.bootstrap.Modal.getInstance(modalEl);
+            if (modal) {
+                modal.hide();
+            }
+        }
+        renderHeaders();
+        debounceAutoSave();
+    }
+
+    const subpartAllocAddBtn = document.getElementById('subpartAllocAdd');
+    if (subpartAllocAddBtn) {
+        subpartAllocAddBtn.addEventListener('click', () => {
+            readSubpartDraftFromDom();
+            subpartDraft.push({
+                id: null,
+                label: nextSubpartLabel(subpartDraft),
+                allocated: defaultAllocated,
+            });
+            renderSubpartDraft();
+            const inputs = document.querySelectorAll('.subpart-draft-allocated');
+            const last = inputs[inputs.length - 1];
+            if (last) {
+                last.focus();
+                last.select();
+            }
+        });
+    }
+    const subpartAllocSaveBtn = document.getElementById('subpartAllocSave');
+    if (subpartAllocSaveBtn) {
+        subpartAllocSaveBtn.addEventListener('click', saveSubpartAllocationDialog);
+    }
+
     function attachHeaderEvents() {
         document.querySelectorAll('.question-toggle').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -1553,31 +1734,18 @@
                 if (!question) {
                     return;
                 }
-                if (question.parts.length === 1 && question.parts[0].label === 'Marks') {
-                    question.parts[0].label = 'a';
-                }
-                const defaultLabel = String.fromCharCode(97 + question.parts.length);
-                const label = prompt('Sub-part label (a, b, c …):', defaultLabel);
-                if (label === null) {
+                openSubpartAllocationDialog(question, true);
+            });
+        });
+
+        document.querySelectorAll('.question-allocated-total').forEach(el => {
+            el.addEventListener('click', event => {
+                event.stopPropagation();
+                const question = questions.find(q => q.id === el.dataset.questionId);
+                if (!question) {
                     return;
                 }
-                const finalLabel = label.trim() || defaultLabel;
-                const userAllocated = prompt('Allocated marks for this sub-part (required):', formatAllocatedDisplay(defaultAllocated));
-                if (userAllocated === null) {
-                    return;
-                }
-                let partAllocated = '';
-                if (`${userAllocated}`.trim() === '') {
-                    alert('Allocated marks is required. Mark entry will stay locked until you set it.');
-                } else {
-                    partAllocated = parseAllocated(userAllocated, defaultAllocated);
-                }
-                question.parts.push({
-                    id: generateId(`${question.id}-p`),
-                    label: finalLabel,
-                    allocated: partAllocated,
-                });
-                renderHeaders();
+                openSubpartAllocationDialog(question, false);
             });
         });
 

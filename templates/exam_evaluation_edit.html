@@ -43,12 +43,17 @@
                 <div class="row g-3">
                     <div class="col-md-6">
                         <label class="form-label">Year</label>
-                        <input type="text" name="year" class="form-control" value="{{ entry.year }}">
+                        <input type="text" name="year" id="entry_year" class="form-control" value="{{ entry.year or '' }}" {% if entry.is_external_subject %}required placeholder="কোড থেকে বসবে, অথবা হাতে লিখুন"{% endif %}>
                     </div>
                     <div class="col-md-6">
                         <label class="form-label">Term</label>
-                        <input type="text" name="term" class="form-control" value="{{ entry.term }}">
+                        <input type="text" name="term" id="entry_term" class="form-control" value="{{ entry.term or '' }}" {% if entry.is_external_subject %}required placeholder="কোড থেকে বসবে, অথবা হাতে লিখুন"{% endif %}>
                     </div>
+                    {% if entry.is_external_subject %}
+                    <div class="col-12">
+                        <small class="text-muted">কোর্স কোড বদলালে Year ও Term আবার বসবে। হাতেও লেখা যাবে।</small>
+                    </div>
+                    {% endif %}
                 </div>
                 <div class="mb-3 mt-3">
                     <label class="form-label">Section</label>
@@ -76,7 +81,7 @@
 
 <script>
 // Auto-select postgraduate if last 4 digits' first digit is "5"
-function checkAndSetProgramLevel(courseCode) {
+function checkAndSetProgramLevel(courseCode, fillYearTerm) {
     if (!courseCode) return;
     
     const levelPG = document.getElementById('levelPG');
@@ -95,10 +100,20 @@ function checkAndSetProgramLevel(courseCode) {
     if (digitsOnly.length >= 4) {
         const lastFourDigits = digitsOnly.slice(-4); // Get last 4 digits
         const firstDigit = lastFourDigits.charAt(0);
+        const secondDigit = lastFourDigits.charAt(1);
+        const yearInput = document.getElementById('entry_year');
+        const termInput = document.getElementById('entry_term');
+        const yearDigitMap = {{ tenant.year_digit_map|tojson }};
+        const termDigitMap = {{ tenant.term_digit_map|tojson }};
+        if (fillYearTerm && yearInput && yearDigitMap[firstDigit]) {
+            yearInput.value = yearDigitMap[firstDigit];
+        }
+        if (fillYearTerm && termInput && termDigitMap[secondDigit]) {
+            termInput.value = termDigitMap[secondDigit];
+        }
         
         if (firstDigit === '5') {
             levelPG.checked = true;
-            console.log(`Auto-selected Postgraduate for course code: ${courseCode} (last 4 digits: ${lastFourDigits}, first digit: ${firstDigit})`);
             return;
         }
     }
@@ -109,14 +124,15 @@ function checkAndSetProgramLevel(courseCode) {
 // Apply on page load if course code matches pattern
 document.addEventListener('DOMContentLoaded', function() {
     const courseCodeInput = document.getElementById('course_code');
-    if (courseCodeInput && courseCodeInput.value) {
+    const externalSubject = {{ 'true' if entry.is_external_subject else 'false' }};
+    if (!externalSubject && courseCodeInput && courseCodeInput.value) {
         checkAndSetProgramLevel(courseCodeInput.value);
     }
     
     // Also listen to manual course code input changes
     if (courseCodeInput) {
         courseCodeInput.addEventListener('input', function() {
-            checkAndSetProgramLevel(this.value);
+            checkAndSetProgramLevel(this.value, externalSubject);
         });
     }
 });

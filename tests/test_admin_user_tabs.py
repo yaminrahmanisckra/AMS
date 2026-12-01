@@ -61,3 +61,50 @@ def test_admin_users_split_into_role_tabs(client, app):
     student_html = students.get_data(as_text=True)
     assert 'A Student' in student_html
     assert 'Office Officer' not in student_html.split('<tbody>', 1)[1].split('</tbody>', 1)[0]
+
+
+def _tbody(html):
+    return html.split('<tbody>', 1)[1].split('</tbody>', 1)[0]
+
+
+def test_multi_role_user_appears_in_every_matching_tab(client, app):
+    with app.app_context():
+        internal = Teacher(name='Punam Chakrabarty', short_name='PC', is_external=False)
+        external = Teacher(name='External Head', short_name='EH', is_external=True)
+        db.session.add_all([internal, external])
+        db.session.flush()
+        _user('admin1', 'admin', 'Administrator')
+        _user('punam', 'head,teacher', 'Punam Chakrabarty', teacher_id=internal.id)
+        _user('exhead', 'dean,head,teacher', 'External Head', teacher_id=external.id)
+        _user('onlyhead', 'head', 'Only Head')
+        _user('inteacher', 'teacher', 'Only Internal', teacher_id=internal.id)
+        _user('ta_student', 'student,teaching_assistant', 'Student Assistant')
+
+    login_client(client, 'admin1', role='admin', window_id=None)
+
+    internal_body = _tbody(client.get('/admin/users?tab=internal').get_data(as_text=True))
+    assert 'Punam Chakrabarty' in internal_body
+    assert 'Only Internal' in internal_body
+    assert 'External Head' not in internal_body
+    assert 'Only Head' not in internal_body
+
+    head_body = _tbody(client.get('/admin/users?tab=head').get_data(as_text=True))
+    assert 'Punam Chakrabarty' in head_body
+    assert 'External Head' in head_body
+    assert 'Only Head' in head_body
+    assert 'Only Internal' not in head_body
+    assert 'Head of Discipline' in head_body
+    assert 'Teacher' in head_body
+
+    external_body = _tbody(client.get('/admin/users?tab=external').get_data(as_text=True))
+    assert 'External Head' in external_body
+    assert 'Punam Chakrabarty' not in external_body
+
+    dean_body = _tbody(client.get('/admin/users?tab=dean').get_data(as_text=True))
+    assert 'External Head' in dean_body
+    assert 'Punam Chakrabarty' not in dean_body
+
+    ta_body = _tbody(client.get('/admin/users?tab=teaching_assistant').get_data(as_text=True))
+    assert 'Student Assistant' in ta_body
+    student_body = _tbody(client.get('/admin/users?tab=students').get_data(as_text=True))
+    assert 'Student Assistant' in student_body

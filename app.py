@@ -1507,6 +1507,14 @@ def create_app():
             except:
                 pass
 
+            if is_external_subject:
+                from utils.tenant import infer_year_term_from_code
+                inferred_year, inferred_term = infer_year_term_from_code(course_code)
+                if not year:
+                    year = inferred_year or None
+                if not term:
+                    term = inferred_term or None
+
             if not course_name or not course_code:
                 flash('Course name and course code are required.', 'danger')
             elif not academic_session or not year or not term:
@@ -1514,17 +1522,21 @@ def create_app():
                     'Rejected exam entry due to missing running context: '
                     f'academic_session={academic_session}, year={year}, term={term}, course_code={course_code}'
                 )
-                flash('Academic Session, Year, and Term are required to keep retake processing in the running term.', 'danger')
+                if is_external_subject:
+                    flash('Academic Session, Year, and Term are required. Type them, or enter a course code so they can be filled from it.', 'danger')
+                else:
+                    flash('Academic Session, Year, and Term are required to keep retake processing in the running term.', 'danger')
             else:
-                # First check if semester is active
-                try:
-                    from utils.semester_utils import is_semester_active
-                    if not is_semester_active(academic_session, year, term, batch=batch):
-                        flash('This semester is not active. Please activate it in Active Semester Management first.', 'danger')
-                        return redirect(url_for('exam_evaluation'))
-                except Exception as e:
-                    current_app.logger.error(f'Error checking active semester: {e}', exc_info=True)
-                    # Continue with chief check if error
+                # External papers belong to another discipline, so the teacher sets year and term.
+                if not is_external_subject:
+                    try:
+                        from utils.semester_utils import is_semester_active
+                        if not is_semester_active(academic_session, year, term, batch=batch):
+                            flash('This semester is not active. Please activate it in Active Semester Management first.', 'danger')
+                            return redirect(url_for('exam_evaluation'))
+                    except Exception as e:
+                        current_app.logger.error(f'Error checking active semester: {e}', exc_info=True)
+                        # Continue with chief check if error
 
                 if not is_external_subject:
                     chief_exists = query_for_window(DutyAssignment, admin_override=False).filter_by(
@@ -2241,6 +2253,18 @@ def create_app():
         if restriction:
             return restriction
         entry = get_or_404_for_window(ExamPaperEvaluation, entry_id)
+        if getattr(entry, 'is_external_subject', False) and not is_admin(current_user):
+            current_teacher = _current_teacher()
+            current_teacher_ids = _teacher_identity_ids(current_teacher)
+            if not current_teacher or entry.owner_teacher_id not in current_teacher_ids:
+                flash('Only the entry owner can delete this external subject.', 'danger')
+                return redirect(url_for('exam_evaluation'))
+        from blueprints.class_management.models import ExamPaperEvaluatorAssignment
+        from blueprints.course_management.models import DutyAssignment
+        for assignment in ExamPaperEvaluatorAssignment.query.filter_by(exam_paper_evaluation_id=entry.id).all():
+            assignment.exam_paper_evaluation_id = None
+        for duty in DutyAssignment.query.filter_by(exam_entry_id=entry.id).all():
+            duty.exam_entry_id = None
         invites = entry.scrutinizer_invites.all() if hasattr(entry, 'scrutinizer_invites') else []
         for invite in invites:
             db.session.delete(invite)
@@ -3514,30 +3538,36 @@ def create_app():
             if teacher:
                 user_teachers[user.id] = teacher
 
-        def _user_tab_key(user):
+        def _user_tab_keys(user):
+            """Every role tab this account belongs in. A person with more than
+            one role stays on each matching list (head + internal teacher, and so on).
+            """
             roles = set(parse_roles(user.role))
+            keys = []
             if 'admin' in roles:
-                return 'admin'
+                keys.append('admin')
             if 'officer' in roles:
-                return 'officer'
+                keys.append('officer')
             if 'dean' in roles:
-                return 'dean'
+                keys.append('dean')
             if 'head' in roles:
-                return 'head'
+                keys.append('head')
             if 'teacher' in roles:
                 teacher = user_teachers.get(user.id)
                 if teacher and getattr(teacher, 'is_external', False):
-                    return 'external'
-                return 'internal'
+                    keys.append('external')
+                else:
+                    keys.append('internal')
             if 'teaching_assistant' in roles:
-                return 'teaching_assistant'
+                keys.append('teaching_assistant')
             if 'student' in roles:
-                return 'students'
-            return 'other'
+                keys.append('students')
+            return keys or ['other']
 
         grouped = {key: [] for key, _label in tab_defs}
         for user in users:
-            grouped[_user_tab_key(user)].append(user)
+            for key in _user_tab_keys(user):
+                grouped[key].append(user)
 
         visible_tabs = [
             {'key': key, 'label': label, 'count': len(grouped[key])}

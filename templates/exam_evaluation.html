@@ -278,6 +278,10 @@
                                 </div>
                                 <div class="exam-eval-entry__actions">
                                     <a href="{{ url_for('exam_marks_entry', entry_id=entry.id) }}" class="btn btn-outline-primary btn-sm">Marks Entry</a>
+                                    <a href="{{ url_for('edit_exam_evaluation', entry_id=entry.id) }}" class="btn btn-outline-secondary btn-sm">Edit</a>
+                                    <form action="{{ url_for('delete_exam_evaluation', entry_id=entry.id) }}" method="POST" class="m-0" onsubmit="return confirm('Delete this external subject? Marks entered for it will be removed.');">
+                                        <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
+                                    </form>
                                 </div>
                             </div>
                             {% endfor %}
@@ -323,9 +327,13 @@
                                         <td>{{ entry.created_at|bd('%d-%m-%Y') }}</td>
                                         <td class="text-end">
                                             <a href="{{ url_for('exam_marks_entry', entry_id=entry.id) }}" class="btn btn-outline-primary btn-sm">Open</a>
+                                            <a href="{{ url_for('edit_exam_evaluation', entry_id=entry.id) }}" class="btn btn-outline-secondary btn-sm">Edit</a>
                                             <form action="{{ url_for('archive_exam_evaluation', entry_id=entry.id) }}" method="POST" class="d-inline">
                                                 <input type="hidden" name="undo" value="1">
                                                 <button type="submit" class="btn btn-outline-secondary btn-sm">Restore</button>
+                                            </form>
+                                            <form action="{{ url_for('delete_exam_evaluation', entry_id=entry.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete this external subject? Marks entered for it will be removed.');">
+                                                <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
                                             </form>
                                         </td>
                                     </tr>
@@ -437,17 +445,7 @@
                     <input type="hidden" name="is_external_subject" value="1">
                     <input type="hidden" id="selected_batch" name="batch" value="">
                     <input type="hidden" id="curriculum_id_hidden" name="curriculum_id" value="">
-                    <input type="hidden" id="entry_academic_session" name="academic_session" value="">
-                    <input type="hidden" id="entry_year" name="year" value="">
-                    <input type="hidden" id="entry_term" name="term" value="">
                     <input type="hidden" id="course_id" name="course_id" value="">
-
-                    <div class="alert alert-info py-2">
-                        <small>
-                            <i class="fas fa-calendar-alt me-1"></i>
-                            Context: <strong id="entry_context_label">Not set</strong>
-                        </small>
-                    </div>
                     
                     <!-- Course Name (Text Input) -->
                     <div class="mb-3">
@@ -465,6 +463,29 @@
                         <input type="text" class="form-control" id="course_code" name="course_code" placeholder="Auto-filled from Course Name">
                     </div>
                     
+                    <div class="mb-3">
+                        <label for="entry_academic_session" class="form-label">Academic Session <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control" id="entry_academic_session" name="academic_session" required list="externalSessionList" placeholder="e.g. 2024-25">
+                        <datalist id="externalSessionList">
+                            {% for session_name in academic_sessions %}
+                            <option value="{{ session_name }}"></option>
+                            {% endfor %}
+                        </datalist>
+                    </div>
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-6">
+                            <label for="entry_year" class="form-label">Year <span class="text-danger">*</span></label>
+                            <input type="text" class="form-control" id="entry_year" name="year" required placeholder="কোড থেকে বসবে, অথবা হাতে লিখুন">
+                        </div>
+                        <div class="col-md-6">
+                            <label for="entry_term" class="form-label">Term <span class="text-danger">*</span></label>
+                            <input type="text" class="form-control" id="entry_term" name="term" required placeholder="কোড থেকে বসবে, অথবা হাতে লিখুন">
+                        </div>
+                        <div class="col-12">
+                            <small class="text-muted">কোর্স কোডের শেষ চার অঙ্ক থেকে Year ও Term নিজে বসবে। ভুল হলে হাতে বদলে দিন।</small>
+                        </div>
+                    </div>
+
                     <!-- Discipline -->
                     <div class="mb-3">
                         <label for="discipline" class="form-label">Discipline</label>
@@ -520,76 +541,41 @@
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     const courseCodeInput = document.getElementById('course_code');
-    const courseNameInput = document.getElementById('course_name');
-    const contextLabel = document.getElementById('entry_context_label');
     const academicSessionInput = document.getElementById('entry_academic_session');
     const yearInput = document.getElementById('entry_year');
     const termInput = document.getElementById('entry_term');
-    const batchInput = document.getElementById('selected_batch');
+    const yearDigitMap = {{ tenant.year_digit_map|tojson }};
+    const termDigitMap = {{ tenant.term_digit_map|tojson }};
 
     function normalize(value) {
         return String(value || '').trim();
     }
 
-    function setEntryContext(academicSession, year, term, batch) {
-        const cleanSession = normalize(academicSession);
-        const cleanYear = normalize(year);
-        const cleanTerm = normalize(term);
-        const cleanBatch = normalize(batch);
-
-        if (academicSessionInput) academicSessionInput.value = cleanSession;
-        if (yearInput) yearInput.value = cleanYear;
-        if (termInput) termInput.value = cleanTerm;
-        if (batchInput && cleanBatch) batchInput.value = cleanBatch;
-
-        if (contextLabel) {
-            const sessionText = cleanSession || '-';
-            const yearText = cleanYear || '-';
-            const termText = cleanTerm || '-';
-            contextLabel.textContent = `${sessionText} | ${yearText} Year | ${termText} Term`;
+    function initializeEntrySession() {
+        if (!academicSessionInput || normalize(academicSessionInput.value)) {
+            return;
         }
-    }
-
-    function initializeEntryContext() {
         const params = new URLSearchParams(window.location.search);
         const qsSession = normalize(params.get('academic_session') || params.get('session'));
-        const qsYear = normalize(params.get('year'));
-        const qsTerm = normalize(params.get('term'));
-        const qsBatch = normalize(params.get('batch'));
-        if (qsSession && qsYear && qsTerm) {
-            setEntryContext(qsSession, qsYear, qsTerm, qsBatch);
+        if (qsSession) {
+            academicSessionInput.value = qsSession;
             return;
         }
 
         const rawConfigs = {{ curriculum_configs|tojson }};
-        const configRows = [];
+        const sessions = [];
         Object.keys(rawConfigs || {}).forEach(curriculumId => {
             const configs = Array.isArray(rawConfigs[curriculumId]) ? rawConfigs[curriculumId] : [];
             configs.forEach(cfg => {
                 const rowSession = normalize(cfg.academic_session);
-                const rowYear = normalize(cfg.year);
-                const rowTerm = normalize(cfg.term);
-                if (!rowSession || !rowYear || !rowTerm) return;
-                configRows.push({
-                    academic_session: rowSession,
-                    year: rowYear,
-                    term: rowTerm,
-                    batch: normalize(cfg.batch)
-                });
+                if (rowSession && sessions.indexOf(rowSession) === -1) {
+                    sessions.push(rowSession);
+                }
             });
         });
-        if (configRows.length > 0) {
-            const defaultRow = configRows[0];
-            setEntryContext(
-                defaultRow.academic_session,
-                defaultRow.year,
-                defaultRow.term,
-                defaultRow.batch
-            );
-            return;
+        if (sessions.length > 0) {
+            academicSessionInput.value = sessions[0];
         }
-
-        setEntryContext('', '', '', '');
     }
     
     // Function to check course code pattern and auto-select program level
@@ -612,10 +598,16 @@ document.addEventListener('DOMContentLoaded', function() {
         if (digitsOnly.length >= 4) {
             const lastFourDigits = digitsOnly.slice(-4); // Get last 4 digits
             const firstDigit = lastFourDigits.charAt(0);
+            const secondDigit = lastFourDigits.charAt(1);
+            if (yearInput && yearDigitMap[firstDigit]) {
+                yearInput.value = yearDigitMap[firstDigit];
+            }
+            if (termInput && termDigitMap[secondDigit]) {
+                termInput.value = termDigitMap[secondDigit];
+            }
             
             if (firstDigit === '5') {
                 levelPG.checked = true;
-                console.log(`Auto-selected Postgraduate for course code: ${courseCode} (last 4 digits: ${lastFourDigits}, first digit: ${firstDigit})`);
                 return;
             }
         }
@@ -637,11 +629,11 @@ document.addEventListener('DOMContentLoaded', function() {
             if (form) {
                 form.reset();
             }
-            initializeEntryContext();
+            initializeEntrySession();
         });
     }
 
-    initializeEntryContext();
+    initializeEntrySession();
 
     if (navigator.onLine && window.AMSOfflineSync) {
         document.querySelectorAll('a[href*="/exam-evaluation/"][href*="/marks"]').forEach(function(link) {
