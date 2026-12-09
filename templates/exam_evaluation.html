@@ -446,6 +446,11 @@
                     <input type="hidden" id="selected_batch" name="batch" value="">
                     <input type="hidden" id="curriculum_id_hidden" name="curriculum_id" value="">
                     <input type="hidden" id="course_id" name="course_id" value="">
+
+                    <div class="mb-3">
+                        <label for="university_name" class="form-label">University Name (optional)</label>
+                        <input type="text" class="form-control" id="university_name" name="university_name" maxlength="200" placeholder="Enter university name">
+                    </div>
                     
                     <!-- Course Name (Text Input) -->
                     <div class="mb-3">
@@ -486,16 +491,23 @@
                         </div>
                     </div>
 
-                    <!-- Discipline -->
-                    <div class="mb-3">
-                        <label for="discipline" class="form-label">Discipline</label>
-                        <input type="text" name="discipline" id="discipline" class="form-control" value="Law">
-                    </div>
-                    
-                    <!-- School -->
-                    <div class="mb-3">
-                        <label for="school" class="form-label">School</label>
-                        <input type="text" name="school" id="school" class="form-control" value="Law">
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-6">
+                            <label for="discipline_label" class="form-label">Department / custom field name</label>
+                            <input type="text" name="discipline_label" id="discipline_label" class="form-control" value="Department" maxlength="100">
+                        </div>
+                        <div class="col-md-6">
+                            <label for="discipline" class="form-label">First field value</label>
+                            <input type="text" name="discipline" id="discipline" class="form-control" value="Law">
+                        </div>
+                        <div class="col-md-6">
+                            <label for="school_label" class="form-label">Faculty / custom field name</label>
+                            <input type="text" name="school_label" id="school_label" class="form-control" value="Faculty" maxlength="100">
+                        </div>
+                        <div class="col-md-6">
+                            <label for="school" class="form-label">Second field value</label>
+                            <input type="text" name="school" id="school" class="form-control" value="Law">
+                        </div>
                     </div>
                     
                     <!-- Section -->

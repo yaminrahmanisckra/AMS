@@ -1490,6 +1490,9 @@ def create_app():
             course_code = request.form.get('course_code')
             discipline = request.form.get('discipline', current_tenant().short_name)
             school = request.form.get('school', current_tenant().short_name)
+            university_name = (request.form.get('university_name') or '').strip() or None
+            discipline_label = (request.form.get('discipline_label') or '').strip()
+            school_label = (request.form.get('school_label') or '').strip()
             year = (request.form.get('year') or '').strip() or None
             term = (request.form.get('term') or '').strip() or None
             section = request.form.get('section')
@@ -1566,6 +1569,9 @@ def create_app():
                     batch=batch,
                     discipline=discipline,
                     school=school,
+                    university_name=university_name,
+                    discipline_label=(discipline_label or 'Department') if is_external_subject else None,
+                    school_label=(school_label or 'Faculty') if is_external_subject else None,
                     year=year,
                     term=term,
                     section=section,
@@ -2227,6 +2233,10 @@ def create_app():
             entry.batch = request.form.get('batch') or None
             entry.discipline = request.form.get('discipline')
             entry.school = request.form.get('school')
+            if getattr(entry, 'is_external_subject', False):
+                entry.university_name = (request.form.get('university_name') or '').strip() or None
+                entry.discipline_label = (request.form.get('discipline_label') or '').strip() or 'Department'
+                entry.school_label = (request.form.get('school_label') or '').strip() or 'Faculty'
             entry.section = request.form.get('section')
             entry.program_level = request.form.get('program_level', entry.program_level)
             if getattr(entry, 'is_external_subject', False):
@@ -2421,6 +2431,7 @@ def create_app():
 
     def _generate_marks_pdf(entry, data):
         """A4 portrait mark sheet. Question and sub-part (a, b, c) headers share one width."""
+        from xml.sax.saxutils import escape
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -2524,33 +2535,71 @@ def create_app():
 
         page_width = doc.width
         elements = []
-        elements.append(Paragraph('Khulna University', title_style))
+
+        def _meta_value(value):
+            return Paragraph(escape(str(value or '—')), meta_value)
+
+        university_name = (getattr(entry, 'university_name', None) or '').strip() or 'Khulna University'
+        elements.append(Paragraph(escape(university_name), title_style))
         elements.append(Paragraph('Exam Mark Sheet', subtitle_style))
 
-        info_table = Table(
-            [
+        is_external_subject = getattr(entry, 'is_external_subject', False)
+        if is_external_subject:
+            first_field_label = getattr(entry, 'discipline_label', None) or 'Department'
+            second_field_label = getattr(entry, 'school_label', None) or 'Faculty'
+            metadata_rows = [
                 [
                     Paragraph('Course', meta_label),
-                    Paragraph(entry.course_name or '—', meta_value),
+                    _meta_value(entry.course_name),
                     Paragraph('Code', meta_label),
-                    Paragraph(entry.course_code or '—', meta_value),
+                    _meta_value(entry.course_code),
                     Paragraph('Section', meta_label),
-                    Paragraph(entry.section or '—', meta_value),
+                    _meta_value(entry.section),
+                ],
+                [
+                    Paragraph(escape(first_field_label), meta_label),
+                    _meta_value(entry.discipline),
+                    Paragraph('Year', meta_label),
+                    _meta_value(entry.year),
+                    Paragraph('Term', meta_label),
+                    _meta_value(entry.term),
+                ],
+                [
+                    Paragraph(escape(second_field_label), meta_label),
+                    _meta_value(entry.school),
+                    Paragraph('Session', meta_label),
+                    _meta_value(entry.academic_session),
+                    '', '',
+                ],
+            ]
+            session_span = ('SPAN', (3, 2), (-1, 2))
+        else:
+            metadata_rows = [
+                [
+                    Paragraph('Course', meta_label),
+                    _meta_value(entry.course_name),
+                    Paragraph('Code', meta_label),
+                    _meta_value(entry.course_code),
+                    Paragraph('Section', meta_label),
+                    _meta_value(entry.section),
                 ],
                 [
                     Paragraph('Discipline', meta_label),
-                    Paragraph(entry.discipline or '—', meta_value),
+                    _meta_value(entry.discipline),
                     Paragraph('Year', meta_label),
-                    Paragraph(entry.year or '—', meta_value),
+                    _meta_value(entry.year),
                     Paragraph('Term', meta_label),
-                    Paragraph(entry.term or '—', meta_value),
+                    _meta_value(entry.term),
                 ],
                 [
                     Paragraph('Session', meta_label),
-                    Paragraph(entry.academic_session or '—', meta_value),
+                    _meta_value(entry.academic_session),
                     '', '', '', '',
                 ],
-            ],
+            ]
+            session_span = ('SPAN', (1, 2), (-1, 2))
+        info_table = Table(
+            metadata_rows,
             colWidths=_fit_widths([0.14, 0.26, 0.12, 0.16, 0.14, 0.18], page_width),
         )
         info_table.setStyle(TableStyle([
@@ -2561,7 +2610,7 @@ def create_app():
             ('RIGHTPADDING', (0, 0), (-1, -1), 4),
             ('TOPPADDING', (0, 0), (-1, -1), 3),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-            ('SPAN', (1, 2), (-1, 2)),
+            session_span,
         ]))
         elements.append(info_table)
         elements.append(Spacer(1, 6))
@@ -3083,51 +3132,49 @@ def create_app():
             except json.JSONDecodeError:
                 initial_data = {}
 
-        # Auto-populate discipline and school from teacher's institute if missing
-        # Also normalize existing values that contain extra words (e.g. full institute label).
-        needs_update = False
-        
-        # Normalize discipline: extract first word if it contains multiple words
-        if entry.discipline and ' ' in entry.discipline:
-            discipline_parts = entry.discipline.split()
-            if discipline_parts:
-                entry.discipline = discipline_parts[0]
-                needs_update = True
-        elif not entry.discipline:
-            if entry.owner_teacher and entry.owner_teacher.institute:
-                institute = entry.owner_teacher.institute
-                institute_parts = institute.split()
-                if institute_parts:
-                    entry.discipline = institute_parts[0]
+        if not getattr(entry, 'is_external_subject', False):
+            # Regular entries use the first word as their discipline/school identifier.
+            needs_update = False
+
+            if entry.discipline and ' ' in entry.discipline:
+                discipline_parts = entry.discipline.split()
+                if discipline_parts:
+                    entry.discipline = discipline_parts[0]
+                    needs_update = True
+            elif not entry.discipline:
+                if entry.owner_teacher and entry.owner_teacher.institute:
+                    institute = entry.owner_teacher.institute
+                    institute_parts = institute.split()
+                    if institute_parts:
+                        entry.discipline = institute_parts[0]
+                    else:
+                        entry.discipline = current_tenant().short_name
                 else:
                     entry.discipline = current_tenant().short_name
+                needs_update = True
+
+            if entry.school:
+                if ' ' in entry.school or entry.school == current_tenant().institute_label:
+                    school_parts = entry.school.split()
+                    if school_parts:
+                        entry.school = school_parts[0]
+                    else:
+                        entry.school = current_tenant().short_name
+                    needs_update = True
             else:
-                entry.discipline = current_tenant().short_name
-            needs_update = True
-        
-        # Normalize school: extract first word if it contains multiple words or is current_tenant().institute_label
-        if entry.school:
-            if ' ' in entry.school or entry.school == current_tenant().institute_label:
-                school_parts = entry.school.split()
-                if school_parts:
-                    entry.school = school_parts[0]
+                if entry.owner_teacher and entry.owner_teacher.institute:
+                    institute = entry.owner_teacher.institute
+                    institute_parts = institute.split()
+                    if institute_parts:
+                        entry.school = institute_parts[0]
+                    else:
+                        entry.school = current_tenant().short_name
                 else:
                     entry.school = current_tenant().short_name
                 needs_update = True
-        else:
-            if entry.owner_teacher and entry.owner_teacher.institute:
-                institute = entry.owner_teacher.institute
-                institute_parts = institute.split()
-                if institute_parts:
-                    entry.school = institute_parts[0]
-                else:
-                    entry.school = current_tenant().short_name
-            else:
-                entry.school = current_tenant().short_name
-            needs_update = True
-        
-        if needs_update:
-            db.session.commit()
+
+            if needs_update:
+                db.session.commit()
 
         return render_template('exam_evaluation_marks.html', entry=entry, role=role, initial_marks_data=initial_data)
 

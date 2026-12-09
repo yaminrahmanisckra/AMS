@@ -34,8 +34,11 @@
                             <ul class="list-unstyled mb-0 small">
                                 <li><strong>Course:</strong> {{ entry.course_name }}</li>
                                 <li><strong>Course Code:</strong> {{ entry.course_code }}</li>
-                                <li><strong>Discipline:</strong> {{ entry.discipline or 'Law' }}</li>
-                                <li><strong>School:</strong> {{ entry.school or 'Law' }}</li>
+                                {% if entry.university_name %}
+                                <li><strong>University:</strong> {{ entry.university_name }}</li>
+                                {% endif %}
+                                <li><strong>{{ (entry.discipline_label or 'Department') if entry.is_external_subject else 'Discipline' }}:</strong> {{ entry.discipline or 'Law' }}</li>
+                                <li><strong>{{ (entry.school_label or 'Faculty') if entry.is_external_subject else 'School' }}:</strong> {{ entry.school or 'Law' }}</li>
                             </ul>
                         </div>
                     </div>
