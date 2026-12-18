@@ -160,7 +160,9 @@
     <section class="mts-step" id="mts-quiz">
       {{ step_head('question-circle', 'Phase 3', 'Quiz', (quiz_n|string) ~ ' Q') }}
       <div class="mts-step-body">
-        <p class="text-muted small mb-3">প্রতিটি অপশনের পাশে <strong>সঠিক</strong> বেছে দিন — সেটাই গ্রেড হবে। স্টুডেন্ট জমা দেওয়ার পর শুধু সঠিক/ভুল দেখবে; ভুল হলে সঠিক অপশন দেখানো হয় না।</p>
+        {% set ns_total = namespace(marks=0) %}
+        {% for q in quiz_pack.questions %}{% set ns_total.marks = ns_total.marks + (q.marks or 1) %}{% endfor %}
+        <p class="text-muted small mb-3">প্রতিটি প্রশ্নে নম্বর দিন (মোট {{ ns_total.marks }} নম্বর)। স্কোর = পাওয়া নম্বর ÷ ওই পক্ষের মোট নম্বর × 100% — পাস মার্ক ও উইটনেস/এক্সিবিট আনলক এই % দিয়েই হয়। প্রতিটি অপশনের পাশে <strong>সঠিক</strong> বেছে দিন — সেটাই গ্রেড হবে। স্টুডেন্ট জমা দেওয়ার পর শুধু সঠিক/ভুল দেখবে; ভুল হলে সঠিক অপশন দেখানো হয় না।</p>
         <div class="row g-3 mb-3">
           <div class="col-12">
             <label class="form-label" for="quiz_brief">Topics / laws for AI (and your notes)</label>
@@ -257,12 +259,113 @@
                   <option value="defence" {% if q.side == 'defence' %}selected{% endif %}>Defence only</option>
                 </select>
               </div>
+              <div class="col-6 col-md-3">
+                <label class="form-label" for="quiz_{{ q.id }}_marks">Marks (নম্বর)</label>
+                <input class="form-control" id="quiz_{{ q.id }}_marks" type="number" min="1" max="100" step="1" name="quiz_{{ q.id }}_marks" value="{{ q.marks or 1 }}" required>
+              </div>
             </div>
           </div>
         {% endfor %}
       </div>
     </section>
   </form>
+
+  <section class="mts-step mb-4" id="mts-quiz-test">
+    {{ step_head('vial', 'Teacher only', 'Test run', 'nothing is saved') }}
+    <div class="mts-step-body">
+      <p class="text-muted small mb-3">সেভ করা কুইজটি একজন স্টুডেন্টের মতো নিজে দিয়ে দেখুন। কোন স্কোরে কোন উইটনেস ও এক্সিবিট আনলক হয় তা নিচে দেখাবে। এই চেষ্টা কোথাও সেভ হয় না, কোনো টিমের স্কোরও বদলায় না। প্রশ্ন বা নম্বর বদলালে আগে <strong>Save quiz</strong> দিন।</p>
+      <form method="POST" class="mb-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="panel" value="quiz">
+        <div class="row g-2 align-items-end">
+          <div class="col-8 col-md-4">
+            <label class="form-label" for="test_side_pick">Take it as</label>
+            <select class="form-select" id="test_side_pick" name="test_side" onchange="this.form.submit()">
+              <option value="prosecution" {% if test_side == 'prosecution' %}selected{% endif %}>Prosecution ({{ test_questions.prosecution|length }} Q)</option>
+              <option value="defence" {% if test_side == 'defence' %}selected{% endif %}>Defence ({{ test_questions.defence|length }} Q)</option>
+            </select>
+          </div>
+        </div>
+      </form>
+      {% set tq = test_questions[test_side] %}
+      {% if not tq %}
+        <p class="text-muted mb-0">এই পক্ষের জন্য সম্পূর্ণ কোনো প্রশ্ন নেই (প্রশ্ন, অন্তত ২টি অপশন ও সঠিক উত্তর লাগবে)।</p>
+      {% else %}
+      {% set given = {} %}
+      {% if quiz_test and quiz_test.side == test_side %}
+        {% for row in quiz_test.rows %}{% set _ = given.update({row.id: row}) %}{% endfor %}
+      {% endif %}
+      <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="panel" value="quiz">
+        <input type="hidden" name="test_side" value="{{ test_side }}">
+        {% for q in tq %}
+          {% set res = given.get(q.id) %}
+          <fieldset class="mb-3">
+            <legend class="h6">{{ loop.index }}. {{ q.prompt }} <span class="mts-q-marks">[{{ q.marks }} নম্বর]</span></legend>
+            {% for choice in q.choices %}
+              {% set picked = res and choice == res.given %}
+              <label class="mts-choice{% if picked and res.correct %} is-ok{% elif picked %} is-bad{% endif %}" for="tq_{{ q.id }}_{{ loop.index }}">
+                <input type="radio" name="tq_{{ q.id }}" id="tq_{{ q.id }}_{{ loop.index }}" value="{{ choice }}" {% if picked %}checked{% endif %}>
+                <span>{{ choice }}</span>
+                {% if picked and res.correct %}<em class="mts-choice-mark ok">সঠিক</em>{% elif picked %}<em class="mts-choice-mark bad">ভুল</em>{% endif %}
+              </label>
+            {% endfor %}
+            {% if res and not res.correct %}
+              <p class="small text-muted mb-0">সঠিক উত্তর: {{ res.answer_label }}</p>
+            {% endif %}
+          </fieldset>
+        {% endfor %}
+        <p class="small text-muted">উত্তর না দিলে সেই প্রশ্ন ভুল ধরা হয় — কম স্কোরে কী আনলক হয় দেখতে কিছু ফাঁকা রাখতে পারেন।</p>
+        <button class="btn btn-outline-primary w-100" type="submit" name="action" value="test_quiz">
+          <i class="fas fa-vial me-1"></i>Check my test answers
+        </button>
+      </form>
+      {% endif %}
+
+      {% if quiz_test %}
+      <div class="mts-q-card mt-3" id="mts-quiz-test-result">
+        <h3 class="h6">Result ({{ 'Prosecution' if quiz_test.side == 'prosecution' else 'Defence' }})</h3>
+        <p class="mb-2"><strong>{{ quiz_test.earned }}/{{ quiz_test.total }} নম্বর · {{ quiz_test.score }}%</strong>
+          — {% if quiz_test.passed %}<span class="text-success">Pass</span>{% else %}<span class="text-danger">Not passed</span>{% endif %}
+          (pass mark {{ quiz_test.pass_score }}%{% if quiz_test.pass_marks is not none %} ≈ {{ quiz_test.pass_marks }}/{{ quiz_test.total }} নম্বর{% endif %})</p>
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-3">
+            <thead><tr><th>Witness</th><th>Called by</th><th>Needs</th><th>Status</th></tr></thead>
+            <tbody>
+            {% for w in quiz_test.witnesses %}
+              <tr>
+                <td>{{ w.name }}</td>
+                <td>{{ (w.side or '')|capitalize }}</td>
+                <td>{% if w.official %}always open (IO / expert){% else %}{{ w.need }}%{% if w.need_marks is not none %} ≈ {{ w.need_marks }}/{{ quiz_test.total }}{% else %} (unreachable){% endif %}{% endif %}</td>
+                <td>{% if w.unlocked %}<span class="text-success"><i class="fas fa-lock-open me-1"></i>Unlocked</span>{% else %}<span class="text-danger"><i class="fas fa-lock me-1"></i>Locked</span>{% endif %}</td>
+              </tr>
+            {% else %}
+              <tr><td colspan="4" class="text-muted">No witnesses yet.</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          <table class="table table-sm align-middle mb-0">
+            <thead><tr><th>Exhibit</th><th>Exhibit of</th><th>Needs</th><th>Status</th></tr></thead>
+            <tbody>
+            {% for e in quiz_test.exhibits %}
+              <tr>
+                <td>{{ e.title }}</td>
+                <td>{{ (e.side or '')|capitalize }}</td>
+                <td>{{ e.need }}%{% if e.need_marks is not none %} ≈ {{ e.need_marks }}/{{ quiz_test.total }}{% else %} (unreachable){% endif %}</td>
+                <td>{% if e.unlocked %}<span class="text-success"><i class="fas fa-lock-open me-1"></i>Unlocked</span>{% else %}<span class="text-danger"><i class="fas fa-lock me-1"></i>Locked</span>{% endif %}</td>
+              </tr>
+            {% else %}
+              <tr><td colspan="4" class="text-muted">No exhibits yet.</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="small text-muted mt-2 mb-0">এই পক্ষের স্টুডেন্ট এই স্কোর পেলে ঠিক এগুলোই দেখবে — "Needs" এই পক্ষের জন্য সেট করা %। প্রতিটি পক্ষের থ্রেশহোল্ড বদলাতে Witnesses / Exhibits প্যানেলে যান।</p>
+      </div>
+      {% endif %}
+    </div>
+  </section>
   {% endif %}
 
   {% if panel == 'cast' %}
@@ -543,14 +646,22 @@
                     <label class="form-label">Designation</label>
                     <input class="form-control" name="w{{ witness.id }}_designation" value="{{ witness.designation or '' }}">
                   </div>
+                  {% if witness.is_official_prosecution() %}
                   <div class="col-md-4">
                     <label class="form-label">Unlock name + player ID at (%)</label>
-                    {% if witness.is_official_prosecution() %}
-                      <div class="form-control-plaintext">Not locked — prosecution can see this witness</div>
-                    {% else %}
-                    <input class="form-control" type="number" min="0" max="100" name="w{{ witness.id }}_unlock_min_score" value="{{ witness.unlock_min_score if witness.unlock_min_score is not none else 60 }}">
-                    {% endif %}
+                    <div class="form-control-plaintext">Not locked — both teams see this witness</div>
                   </div>
+                  {% else %}
+                  {% set w_base = witness.unlock_min_score if witness.unlock_min_score is not none else 60 %}
+                  {% for side, side_label in (('prosecution', 'Prosecution'), ('defence', 'Defence')) %}
+                  {% set w_side = witness[side ~ '_unlock_score'] %}
+                  <div class="col-6 col-md-2">
+                    <label class="form-label" for="w{{ witness.id }}_{{ side }}_unlock_score">{{ side_label }} sees at (%)</label>
+                    <input class="form-control" type="number" min="0" max="100" id="w{{ witness.id }}_{{ side }}_unlock_score" name="w{{ witness.id }}_{{ side }}_unlock_score" value="{{ w_side if w_side is not none else w_base }}">
+                    <div class="form-text">{{ 'নিজ পক্ষ' if (witness.called_by or 'prosecution') == side else 'প্রতিপক্ষ' }}</div>
+                  </div>
+                  {% endfor %}
+                  {% endif %}
                   {% if witness.role == 'io' %}
                     <div class="col-12"><label class="form-label">Investigation timeline &amp; seizure</label>
                       <textarea class="form-control" name="w{{ witness.id }}_timeline" rows="3">{{ card.timeline or '' }}</textarea></div>
@@ -599,28 +710,80 @@
         </div>
         {% endif %}
         <p class="mts-hidden-note mb-3"><i class="fas fa-eye-slash me-1"></i>You can review and edit these now. Students only unlock them in Phase 3, after the quiz score.</p>
+        <div class="mts-q-card mb-3">
+          <h3 class="h6 mb-3">Add exhibit</h3>
+          <div class="row g-3">
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="new_exhibit_title">Title</label>
+              <input class="form-control" id="new_exhibit_title" name="new_exhibit_title" maxlength="200" placeholder="e.g. জব্দ তালিকা — রক্তমাখা দা">
+            </div>
+            <div class="col-6 col-md-3">
+              <label class="form-label" for="new_exhibit_key">Type</label>
+              <select class="form-select" id="new_exhibit_key" name="new_exhibit_key">
+                {% for key, label in exhibit_keys %}
+                  <option value="{{ key }}"{% if key == 'other' %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-6 col-md-3">
+              <label class="form-label" for="new_exhibit_produced_by">Exhibit of</label>
+              <select class="form-select" id="new_exhibit_produced_by" name="new_exhibit_produced_by">
+                <option value="prosecution">Prosecution</option>
+                <option value="defence">Defence</option>
+              </select>
+            </div>
+            <div class="col-12">
+              <label class="form-label" for="new_exhibit_summary">Summary (optional)</label>
+              <textarea class="form-control" id="new_exhibit_summary" name="new_exhibit_summary" rows="2"></textarea>
+            </div>
+            <div class="col-12">
+              <label class="form-label" for="new_exhibit_body">Full text (optional)</label>
+              <textarea class="form-control" id="new_exhibit_body" name="new_exhibit_body" rows="4"></textarea>
+            </div>
+            <div class="col-12 col-md-4 ms-md-auto">
+              <button class="btn btn-teal w-100" type="submit" name="action" value="add_exhibit">
+                <i class="fas fa-plus me-1"></i>Add exhibit
+              </button>
+            </div>
+          </div>
+          <p class="small text-muted mt-2 mb-0">নতুন এক্সিবিট দুই পক্ষের জন্যই 60%-এ খোলে। যোগ করার পর নিচে প্রতিটি পক্ষের % বদলে Save দিন।</p>
+        </div>
         {% if not case.exhibits %}
-          <p class="text-muted mb-0">Generate the AI pack to create seizure list, PM report, and case diary items.</p>
+          <p class="text-muted mb-0">No exhibits yet. Add one above, or generate the AI pack.</p>
         {% endif %}
         {% for exhibit in case.exhibits %}
           {% set ebody = exhibit.body() %}
           <div class="mts-q-card">
-            <div class="d-flex justify-content-end mb-2">
+            <div class="d-flex justify-content-end align-items-center gap-2 mb-2">
               <a class="mts-dl" href="{{ url_for('mock_trial_simulator.exhibit_pdf', case_id=case.id, exhibit_id=exhibit.id) }}"><i class="fas fa-file-pdf"></i>PDF</a>
+              <button class="btn btn-outline-danger btn-sm" type="submit" name="delete_exhibit_id" value="{{ exhibit.id }}" onclick="return confirm('Delete this exhibit?');">
+                <i class="fas fa-trash-alt me-1"></i>Delete
+              </button>
             </div>
             <div class="row g-3">
               <div class="col-12 col-md-6">
                 <label class="form-label">Title</label>
                 <input class="form-control" name="e{{ exhibit.id }}_title" value="{{ exhibit.title }}">
               </div>
-              <div class="col-6 col-md-3">
+              <div class="col-6 col-md-2">
                 <label class="form-label">Type</label>
                 <input class="form-control" value="{{ exhibit.exhibit_key }}" disabled>
               </div>
-              <div class="col-6 col-md-3">
-                <label class="form-label">Student unlock score (0–100)</label>
-                <input class="form-control" type="number" min="0" max="100" name="e{{ exhibit.id }}_unlock_min_score" value="{{ exhibit.unlock_min_score }}">
+              <div class="col-6 col-md-4">
+                <label class="form-label" for="e{{ exhibit.id }}_produced_by">Exhibit of</label>
+                <select class="form-select" id="e{{ exhibit.id }}_produced_by" name="e{{ exhibit.id }}_produced_by">
+                  <option value="prosecution" {% if exhibit.produced_by != 'defence' %}selected{% endif %}>Prosecution</option>
+                  <option value="defence" {% if exhibit.produced_by == 'defence' %}selected{% endif %}>Defence</option>
+                </select>
               </div>
+              {% for side, side_label in (('prosecution', 'Prosecution'), ('defence', 'Defence')) %}
+              {% set e_side = exhibit[side ~ '_unlock_score'] %}
+              <div class="col-6 col-md-3">
+                <label class="form-label" for="e{{ exhibit.id }}_{{ side }}_unlock_score">{{ side_label }} sees at (%)</label>
+                <input class="form-control" type="number" min="0" max="100" id="e{{ exhibit.id }}_{{ side }}_unlock_score" name="e{{ exhibit.id }}_{{ side }}_unlock_score" value="{{ e_side if e_side is not none else exhibit.unlock_min_score }}">
+                <div class="form-text">{{ 'নিজ পক্ষ' if (exhibit.produced_by or 'prosecution') == side else 'প্রতিপক্ষ' }}</div>
+              </div>
+              {% endfor %}
               <div class="col-12">
                 <label class="form-label">Summary</label>
                 <textarea class="form-control" name="e{{ exhibit.id }}_summary" rows="2">{{ exhibit.summary or '' }}</textarea>

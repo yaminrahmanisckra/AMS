@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Review AI Diagnostic{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+      <h1 class="h3 mb-1">Review AI Diagnostic</h1>
+      <div class="text-muted">
+        Student: {{ assignment.student.full_name }}
+        {% if stage %} · Level: {{ stage.name }}{% endif %}
+        · Generated with {{ assignment.assessment.ai_provider or 'configured AI' }}
+        {% if assignment.assessment.ai_model_name %}({{ assignment.assessment.ai_model_name }}){% endif %}
+      </div>
+    </div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('blcdp.teacher_dashboard') }}">Teacher dashboard</a>
+  </div>
+
+  <div class="alert alert-info">
+    Check every question and answer before approval. The test remains private to this student and will not be available until approved.
+    Copy/paste is {{ 'allowed' if assignment.clipboard_allowed else 'blocked in answer fields' }}.
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h4">{{ assignment.assessment.title }}</h2>
+      <p>{{ assignment.assessment.instructions }}</p>
+      {% for item in items %}
+        <section class="border-top pt-3 mt-3">
+          <div class="small text-muted">Question {{ loop.index }} · {{ item.subcompetency.code }} — {{ item.subcompetency.name }}</div>
+          <p class="mb-1">{{ item.prompt }}</p>
+          {% if item.prompt_bn %}<p class="text-muted">{{ item.prompt_bn }}</p>{% endif %}
+          {% if item.item_type == 'multiple_choice' %}
+            <ol type="A">
+              {% for option in item.options_list %}
+                <li>{{ option.text }}</li>
+              {% endfor %}
+            </ol>
+            <div><strong>Correct answer:</strong> {{ item.correct_answer }}</div>
+          {% else %}
+            <div><strong>Teacher review guidance:</strong> {{ item.rubric_data.teacher_review_guidance }}</div>
+          {% endif %}
+        </section>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="d-flex flex-wrap gap-2">
+    <form method="post" action="{{ url_for('blcdp.generate_diagnostic_draft', assignment_id=assignment.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-outline-primary" type="submit">Generate a replacement draft</button>
+    </form>
+    <form method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-success" type="submit">Approve and assign to student</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

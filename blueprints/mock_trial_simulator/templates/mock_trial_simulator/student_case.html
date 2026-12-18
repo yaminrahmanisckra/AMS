@@ -201,9 +201,9 @@
     <section class="mts-step" id="mts-quiz">
       {{ step_head('question-circle', 'Phase 3', 'Quiz', (quiz_score|string) ~ '%' if quiz_score else 'open') }}
       <div class="mts-step-body">
-        <p class="text-muted small mb-3">পাস মার্ক {{ quiz_pass_score }}%। জমা দেওয়ার পর কোন প্রশ্ন সঠিক/ভুল তা দেখবেন। ভুল হলে সঠিক অপশন দেখানো হবে না।{% if quiz_allow_retake %} শিক্ষক আবার চেষ্টা করার অনুমতি দিয়েছেন।{% endif %}</p>
+        <p class="text-muted small mb-3">মোট {{ quiz_total_marks }} নম্বর · পাস মার্ক {{ quiz_pass_score }}%। জমা দেওয়ার পর কোন প্রশ্ন সঠিক/ভুল তা দেখবেন। ভুল হলে সঠিক অপশন দেখানো হবে না।{% if quiz_allow_retake %} শিক্ষক আবার চেষ্টা করার অনুমতি দিয়েছেন।{% endif %}</p>
         {% if quiz_attempted %}
-          <p class="small mb-3">Last score: {{ quiz_score }}%{% if quiz_passed %} · passed{% endif %}</p>
+          <p class="small mb-3">Last score: {{ quiz_earned_marks }}/{{ quiz_total_marks }} নম্বর ({{ quiz_score }}%){% if quiz_passed %} · passed{% endif %}</p>
         {% endif %}
         {% if quiz_locked %}
           <p class="mts-hidden-note mb-3">শিক্ষক আর চেষ্টা করার অনুমতি দেননি।</p>
@@ -213,7 +213,7 @@
           <input type="hidden" name="panel" value="quiz">
           {% for q in quiz %}
             <fieldset class="mb-3" {% if quiz_locked %}disabled{% endif %}>
-              <legend class="h6">{{ loop.index }}. {{ q.prompt }}</legend>
+              <legend class="h6">{{ loop.index }}. {{ q.prompt }} <span class="mts-q-marks">[{{ q.marks }} নম্বর]</span></legend>
               {% for choice in q.choices %}
                 {% set picked = q.given and choice == q.given %}
                 <label class="mts-choice{% if picked and q.marked_correct == true %} is-ok{% elif picked and q.marked_correct == false %} is-bad{% endif %}" for="q_{{ q.id }}_{{ loop.index }}">

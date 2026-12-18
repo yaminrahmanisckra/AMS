@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Task Review Queue{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Task Review Queue</h1>
+  {% for assignment in assignments %}
+    <div class="card mb-2">
+      <div class="card-body d-flex justify-content-between">
+        <div>
+          <strong>{{ assignment.task.title }}</strong>
+          <div>{{ assignment.student.full_name if assignment.student else 'Student' }} · Student ID: {{ assignment.student_user_id }}</div>
+          <div>Status: {{ assignment.status | replace('_', ' ') | title }}</div>
+        </div>
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.task_assignment', assignment_id=assignment.id) }}">Review</a>
+      </div>
+    </div>
+  {% else %}
+    <div class="alert alert-info">No task assignments are available.</div>
+  {% endfor %}
+</div>
+{% endblock %}

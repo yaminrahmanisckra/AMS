@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+{% block title %}LCDP Messages{% endblock %}
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <div class="lcdp-hero mb-4"><h1 class="h3 mb-1">LCDP conversations</h1><p class="mb-0">Messages are visible only to the selected student and LCDP staff, or to members of the selected batch.</p></div>
+  {% if is_teacher %}
+    <form method="get" class="card mb-3"><div class="card-body row g-3 align-items-end">
+      <div class="col-md-4"><label class="form-label" for="thread_type">Conversation type</label><select class="form-select" name="thread_type" id="thread_type"><option value="student" {{ 'selected' if thread_type == 'student' }}>Individual student</option><option value="batch" {{ 'selected' if thread_type == 'batch' }}>Batch</option></select></div>
+      <div class="col-md-4" id="student-choice"><label class="form-label" for="student_user_id">Student</label><select class="form-select" name="student_user_id" id="student_user_id"><option value="">Choose student</option>{% for st, user in students %}<option value="{{ user.id }}" {{ 'selected' if user.id == student_user_id }}>{{ st.name }} ({{ st.student_id }})</option>{% endfor %}</select></div>
+      <div class="col-md-4" id="batch-choice"><label class="form-label" for="batch_name">Batch</label><select class="form-select" name="batch_name" id="batch_name"><option value="">Choose batch</option>{% for batch in batches %}<option value="{{ batch }}" {{ 'selected' if batch == batch_name }}>{{ batch }}</option>{% endfor %}</select></div>
+      <div class="col-12"><button class="btn btn-primary" type="submit">Open conversation</button></div>
+    </div></form>
+  {% else %}
+    <div class="d-flex gap-2 mb-3"><a class="btn {{ 'btn-primary' if thread_type == 'student' else 'btn-outline-primary' }}" href="{{ url_for('blcdp.messages', thread_type='student') }}">Teacher</a>{% if batch_name %}<a class="btn {{ 'btn-primary' if thread_type == 'batch' else 'btn-outline-primary' }}" href="{{ url_for('blcdp.messages', thread_type='batch') }}">My batch</a>{% endif %}</div>
+  {% endif %}
+  {% if (thread_type == 'student' and student_user_id) or (thread_type == 'batch' and batch_name) %}
+    <div class="card"><div class="card-body">
+      <h2 class="h5">{{ 'Batch: ' ~ batch_name if thread_type == 'batch' else 'Student conversation' }}</h2>
+      <div class="mb-3" style="max-height:50vh;overflow:auto">
+        {% for msg in thread_messages %}<article class="border rounded-3 p-3 mb-2"><div class="d-flex justify-content-between gap-2"><strong>{{ msg.sender.full_name or msg.sender.username }}</strong><time class="small text-muted">{{ msg.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</time></div><div class="mt-2" style="white-space:pre-wrap">{{ msg.message }}</div></article>{% else %}<p class="text-muted">No messages yet. Start the conversation.</p>{% endfor %}
+      </div>
+      <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="thread_type" value="{{ thread_type }}"><input type="hidden" name="student_user_id" value="{{ student_user_id or '' }}"><input type="hidden" name="batch_name" value="{{ batch_name }}"><label for="message" class="form-label">Write a message</label><textarea class="form-control mb-2" id="message" name="message" rows="3" maxlength="5000" required></textarea><button class="btn btn-primary" type="submit">Send message</button></form>
+    </div></div>
+  {% endif %}
+</div>
+{% if is_teacher %}<script>const typeEl=document.getElementById('thread_type');const studentEl=document.getElementById('student-choice');const batchEl=document.getElementById('batch-choice');function syncThread(){const batch=typeEl.value==='batch';studentEl.hidden=batch;batchEl.hidden=!batch;}typeEl.addEventListener('change',syncThread);syncThread();</script>{% endif %}
+{% endblock %}

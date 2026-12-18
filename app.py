@@ -490,6 +490,7 @@ def create_app():
         ('self_assessment.', 'self_assessment'),
         ('admission_exam.', 'admission_exam'),
         ('leave_application.', 'leave_application'),
+        ('blcdp.', 'blcdp'),
     )
 
     @app.before_request
@@ -627,6 +628,15 @@ def create_app():
         import logging
         import traceback
         logging.warning('Written Assignment blueprint not loaded: %s', e)
+        logging.warning(traceback.format_exc())
+
+    try:
+        from blueprints.blcdp import blcdp_bp
+        app.register_blueprint(blcdp_bp, url_prefix='/blcdp')
+    except Exception as e:
+        import logging
+        import traceback
+        logging.warning('BLCDP blueprint not loaded: %s', e)
         logging.warning(traceback.format_exc())
 
     from blueprints.site_backup import site_backup_bp
@@ -999,6 +1009,7 @@ def create_app():
             teacher_cards=teacher_cards,
             can_arrange_cards=can_arrange_cards,
             dashboard_card_order=dashboard_card_order,
+            blcdp_available='blcdp.teacher_dashboard' in app.view_functions,
         ))
         # Add cache-control headers to prevent browser caching of user-specific content
         response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate, private'

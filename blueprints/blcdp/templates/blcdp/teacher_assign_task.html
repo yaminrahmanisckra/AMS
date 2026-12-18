@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Assign BLCDP Task{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <h1 class="h3 mb-0">Assign a BLCDP Task</h1>
+    <a class="btn btn-outline-secondary" href="{{ url_for('blcdp.teacher_dashboard') }}">Teacher dashboard</a>
+  </div>
+
+  {% if not tasks %}
+    <div class="alert alert-warning">There are no approved BLCDP tasks available for this academic window.</div>
+  {% elif not students %}
+    <div class="alert alert-warning">No student accounts are linked to the student roster yet.</div>
+  {% else %}
+    <form method="post" class="card">
+      <div class="card-body">
+        <div class="mb-3">
+          <label for="target" class="form-label">Assign to</label>
+          <select class="form-select" id="target" name="target" required>
+            <option value="individual">One student</option>
+            <option value="cohort">A cohort (batch)</option>
+          </select>
+        </div>
+
+        <div class="mb-3" id="individual-target">
+          <label for="student_user_id" class="form-label">Student</label>
+          <select class="form-select" id="student_user_id" name="student_user_id">
+            <option value="">Select a student</option>
+            {% for student, user in students %}
+              <option value="{{ user.id }}">{{ student.name }} ({{ student.student_id }})</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="mb-3" id="cohort-target" hidden>
+          <label for="batch" class="form-label">Cohort / batch</label>
+          <select class="form-select" id="batch" name="batch" disabled>
+            <option value="">Select a cohort</option>
+            {% for batch in batches %}
+              <option value="{{ batch }}">{{ batch }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="mb-3">
+          <label for="task_id" class="form-label">Development task</label>
+          <select class="form-select" id="task_id" name="task_id" required>
+            <option value="">Select a task</option>
+            {% for task in tasks %}
+              <option value="{{ task.id }}">{{ task.title }} — {{ task.difficulty|title }} ({{ task.estimated_minutes }} min)</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="mb-3">
+          <label for="due_date" class="form-label">Due date <span class="text-muted">(optional)</span></label>
+          <input class="form-control" type="date" id="due_date" name="due_date">
+        </div>
+
+        <button class="btn btn-primary" type="submit">Assign task</button>
+      </div>
+    </form>
+  {% endif %}
+</div>
+
+<script>
+  const targetSelect = document.getElementById('target');
+  if (targetSelect) {
+    const individualTarget = document.getElementById('individual-target');
+    const cohortTarget = document.getElementById('cohort-target');
+    const studentSelect = document.getElementById('student_user_id');
+    const batchSelect = document.getElementById('batch');
+    const updateTarget = () => {
+      const isCohort = targetSelect.value === 'cohort';
+      individualTarget.hidden = isCohort;
+      cohortTarget.hidden = !isCohort;
+      studentSelect.required = !isCohort;
+      studentSelect.disabled = isCohort;
+      batchSelect.required = isCohort;
+      batchSelect.disabled = !isCohort;
+    };
+    targetSelect.addEventListener('change', updateTarget);
+    updateTarget();
+  }
+</script>
+{% endblock %}

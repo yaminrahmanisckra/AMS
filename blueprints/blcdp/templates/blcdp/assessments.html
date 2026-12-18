@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Assessments{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Diagnostic Assessments</h1>
+  <p class="text-muted">
+    Results describe demonstrated performance for development planning and are not permanent judgments.
+  </p>
+
+  <h2 class="h5 mt-4">Tests assigned by your teacher</h2>
+  <div class="list-group mb-4">
+    {% for assignment in assigned_assessments %}
+      <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div>
+          <strong>{{ assignment.assessment.title }}</strong>
+          <div class="text-muted">
+            Status: {{ assignment.status | replace('_', ' ') | title }}
+            {% if assignment.due_at %} · Due {{ assignment.due_at.strftime('%Y-%m-%d') }}{% endif %}
+          </div>
+        </div>
+        {% if assignment.status == 'completed' and assignment.attempt_id %}
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.assessment_report', attempt_id=assignment.attempt_id) }}">View result</a>
+        {% elif assignment.attempt_id %}
+          <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.take_assessment', attempt_id=assignment.attempt_id) }}">Continue test</a>
+        {% else %}
+          <form method="post" action="{{ url_for('blcdp.start_assessment', assessment_id=assignment.assessment_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-sm btn-primary" type="submit">Take test</button>
+          </form>
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="list-group-item text-muted">No tests have been assigned to you.</div>
+    {% endfor %}
+  </div>
+
+  <h2 class="h5">Open self-assessments</h2>
+  <p class="text-muted">These may be started independently; teacher-assigned tests are listed above.</p>
+  {% for assessment in assessments %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">{{ assessment.title }}</h2>
+        {% if assessment.instructions %}<p>{{ assessment.instructions }}</p>{% endif %}
+        <form method="post" action="{{ url_for('blcdp.start_assessment', assessment_id=assessment.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-primary" type="submit">Start assessment</button>
+        </form>
+      </div>
+    </div>
+  {% else %}
+    <div class="alert alert-info">No published diagnostic assessment is available.</div>
+  {% endfor %}
+
+  {% if attempts %}
+    <h2 class="h5 mt-4">Assessment attempts</h2>
+    <div class="list-group">
+      {% for attempt in attempts %}
+        <div class="list-group-item d-flex justify-content-between align-items-center">
+          <span>Attempt {{ attempt.id }} — {{ attempt.status }}</span>
+          {% if attempt.status == 'submitted' %}
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.assessment_report', attempt_id=attempt.id) }}">View report</a>
+          {% else %}
+            <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.take_assessment', attempt_id=attempt.id) }}">Continue</a>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

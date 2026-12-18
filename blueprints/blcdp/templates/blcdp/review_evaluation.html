@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Review AI Evaluation{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Review AI Evaluation</h1>
+  <p>
+    Status: <strong>{{ evaluation.status | replace('_', ' ') | title }}</strong>
+    {% if evaluation.confidence %}
+      <span class="badge text-bg-secondary">{{ evaluation.confidence }} confidence</span>
+    {% endif %}
+  </p>
+
+  <div class="alert alert-warning">
+    AI output is provisional. The final educational decision remains with the reviewing teacher.
+  </div>
+
+  {% if assignment %}
+    <div class="card mb-3"><div class="card-body">
+      <h2 class="h5">{{ assignment.task.title }}</h2>
+      <div class="small text-muted mb-2">{{ assignment.student.full_name if assignment.student else '' }} · {{ assignment.task.subcompetency.name if assignment.task.subcompetency else '' }} · {{ assignment.task.difficulty|title }}</div>
+      <details><summary>Task instructions</summary><p class="mt-2" style="white-space:pre-line">{{ assignment.task.instructions }}</p></details>
+      <h3 class="h6 mt-3">Student submission</h3>
+      <div class="border rounded-3 p-3 bg-light" style="white-space:pre-line">{{ submission_text }}</div>
+    </div></div>
+  {% endif %}
+
+  <div class="alert {{ 'alert-success' if ai_recommendation == 'mastered' else 'alert-info' }}">
+    <strong>AI recommendation:</strong>
+    {% if ai_recommendation == 'mastered' %}The skill looks mastered at this level.{% else %}More practice is recommended before this skill is closed.{% endif %}
+    <span class="small">(Mastered means at least {{ (mastery_threshold * 100)|round|int }}% of the rubric points and no criterion at zero.)</span>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5">Rubric criterion results</h2>
+      {% for criterion in criteria %}
+        <div class="border-top pt-2 mt-2">
+          <strong>{{ criterion.code }}</strong>: {{ criterion.score }}/{{ criterion_max_scores.get(criterion.code, '—') }}
+          {% if criterion.evidence %}<div><strong>Evidence:</strong> {{ criterion.evidence }}</div>{% endif %}
+          {% if criterion.deficiency %}<div><strong>Deficiency:</strong> {{ criterion.deficiency }}</div>{% endif %}
+          {% if criterion.recommended_action %}<div><strong>Next step:</strong> {{ criterion.recommended_action }}</div>{% endif %}
+        </div>
+      {% else %}
+        <p class="mb-0 text-muted">No structured criterion results are available.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  {% if feedback %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">Feedback</h2>
+        {% for key, value in feedback.items() %}
+          <div class="mb-2"><strong>{{ key | replace('_', ' ') | title }}:</strong> {{ value }}</div>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('blcdp.finalize_ai_evaluation', evaluation_id=evaluation.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="mb-3">
+      <h2 class="h5">Your independent rubric scores</h2>
+      <p class="small text-muted">Score the submitted work yourself before deciding. Material AI–teacher differences are recorded for fairness review.</p>
+      {% for criterion in criteria %}
+        <div class="mb-2">
+          <label class="form-label" for="teacher_score_{{ criterion.code }}">{{ criterion.code }} (0–{{ criterion_max_scores.get(criterion.code, 0) }})</label>
+          <input class="form-control" id="teacher_score_{{ criterion.code }}" name="teacher_score_{{ criterion.code }}" type="number" min="0" max="{{ criterion_max_scores.get(criterion.code, 0) }}" step="0.1" required>
+        </div>
+      {% endfor %}
+    </div>
+    <div class="mb-3">
+      <label class="form-label" for="decision">Teacher decision</label>
+      <select class="form-select" id="decision" name="decision" required>
+        <option value="">Choose a decision</option>
+        <option value="approved">Approve AI evaluation</option>
+        <option value="amended">Approve with amendments</option>
+        <option value="revision_required">Request revision</option>
+        <option value="rejected">Reject AI evaluation</option>
+      </select>
+    </div>
+    {% if evaluation.status == 'provisional' %}
+    <fieldset class="mb-3">
+      <legend class="h6">Is this skill mastered?</legend>
+      <div class="form-check"><input class="form-check-input" type="radio" name="mastery" id="mastery_mastered" value="mastered" {{ 'checked' if ai_recommendation == 'mastered' }}><label class="form-check-label" for="mastery_mastered">Mastered — close this area (remaining tasks in it are skipped)</label></div>
+      <div class="form-check"><input class="form-check-input" type="radio" name="mastery" id="mastery_more" value="more_practice" {{ 'checked' if ai_recommendation != 'mastered' }}><label class="form-check-label" for="mastery_more">More practice — open the next task in this area, or have AI write one</label></div>
+      <div class="form-text">Applies when you approve. "Request revision" asks the student to redo this task and adds an AI follow-up practice.{% if followups_left is not none %} Follow-up practices left in this area: {{ followups_left }}.{% endif %}</div>
+    </fieldset>
+    {% endif %}
+    <div class="mb-3">
+      <label class="form-label" for="teacher_feedback">Teacher feedback</label>
+      <textarea class="form-control" id="teacher_feedback" name="teacher_feedback" rows="5"></textarea>
+    </div>
+    <button class="btn btn-primary" type="submit">Save review</button>
+  </form>
+</div>
+{% endblock %}

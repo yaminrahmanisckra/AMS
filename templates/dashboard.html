@@ -453,6 +453,15 @@ html {
             'show': (is_teacher or is_head) and not is_teaching_assistant and not is_officer and tc.get('mock_trial_simulator', true)
         },
         {
+            'key': 'blcdp',
+            'title': 'LCDP',
+            'desc': 'Legal Competency and Development Programme (LCDP) · Review development plans, assignments, and competency progress.',
+            'icon': 'fas fa-balance-scale',
+            'color_class': 'card-teal',
+            'url': '/blcdp/teacher/dashboard',
+            'show': blcdp_available and ('admin' in _roles or is_teacher or is_head) and not is_teaching_assistant and not is_officer and tenant.features.get('blcdp', false) and tc.get('blcdp', true)
+        },
+        {
             'key': 'exam_paper_evaluation',
             'title': 'Exam Paper Evaluation',
             'desc': 'Submit subject information for exam paper evaluation workflow.',

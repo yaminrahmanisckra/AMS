@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Monitor Diagnostic Test{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+      <h1 class="h3 mb-1">Live diagnostic progress</h1>
+      <div class="text-muted">
+        {{ assignment.student.full_name }} · {{ assignment.assessment.title }}
+      </div>
+    </div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('blcdp.teacher_dashboard') }}">Teacher dashboard</a>
+  </div>
+
+  <div class="alert alert-info">
+    Answers autosave while the student types. Paste events are only a review signal; they do not prove AI use. This page does not track tab changes or claim to measure attention.
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <div class="d-flex justify-content-between">
+        <strong>Progress</strong>
+        <span>{{ answered_count }} / {{ total_count }} answered</span>
+      </div>
+      <div class="progress mt-2" role="progressbar" aria-label="Test progress" aria-valuenow="{{ progress_percent }}" aria-valuemin="0" aria-valuemax="100">
+        <div class="progress-bar" style="width: {{ progress_percent }}%">{{ progress_percent }}%</div>
+      </div>
+      <div class="small text-muted mt-2">Last saved: {{ last_activity.strftime('%Y-%m-%d %H:%M:%S UTC') }}</div>
+      <div class="small text-muted">
+        Copy/paste: {{ 'Allowed' if assignment.clipboard_allowed else 'Blocked in the test answer fields' }}
+      </div>
+    </div>
+  </div>
+
+  {% for item in items %}
+    <section class="card mb-3">
+      <div class="card-body">
+        <div class="d-flex justify-content-between gap-2">
+          <h2 class="h6">Question {{ loop.index }}. {{ item.prompt }}</h2>
+          <span class="badge {{ 'text-bg-success' if item.is_answered else 'text-bg-secondary' }}">
+            {{ 'Answered' if item.is_answered else 'Not answered' }}
+          </span>
+        </div>
+        {% if item.item_type == 'multiple_choice' %}
+          <p class="mb-0"><strong>Current selection:</strong> {{ item.live_answer or 'No answer saved yet.' }}</p>
+        {% else %}
+          <div class="mt-2">
+            <strong>Current written answer:</strong>
+            <div class="border rounded p-2 mt-1" style="white-space: pre-wrap;">{{ item.live_answer or 'No answer saved yet.' }}</div>
+          </div>
+          {% if item.paste_events_count %}
+            <div class="small text-warning-emphasis mt-2">Paste events reported for this answer: {{ item.paste_events_count }}. This is not proof of AI use.</div>
+          {% endif %}
+        {% endif %}
+      </div>
+    </section>
+  {% endfor %}
+
+  <script>
+    window.setTimeout(() => window.location.reload(), 5000);
+  </script>
+</div>
+{% endblock %}

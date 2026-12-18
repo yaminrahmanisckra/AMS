@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Confirm diagnostic scores{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Confirm diagnostic scores</h1>
+  <p class="text-muted">{{ student.full_name if student else 'Student' }} · submitted {{ attempt.submitted_at.strftime('%Y-%m-%d %H:%M') if attempt.submitted_at else '' }}</p>
+
+  {% if job and job.status in ('pending', 'running') %}
+    <div class="alert alert-info">AI is still scoring these answers. You can wait, or score them yourself now.</div>
+  {% elif job and job.status == 'failed' %}
+    <div class="alert alert-warning d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <span>AI scoring failed: {{ job.error_message or 'unknown error' }}. Score the answers yourself, or try AI again.</span>
+      <form method="post" action="{{ url_for('blcdp.rerun_diagnostic_scoring', attempt_id=attempt.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-sm btn-outline-dark" type="submit">Run AI scoring again</button>
+      </form>
+    </div>
+  {% else %}
+    <div class="alert alert-light border">Multiple-choice answers are already scored. Check the AI score for each written answer, change it where you disagree, and confirm. The plan is drafted from these confirmed scores.</div>
+  {% endif %}
+
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    {% for row in rows %}
+      {% set response = row.response %}{% set item = row.item %}
+      <div class="card">
+        <div class="card-body">
+          <div class="small text-muted mb-1">Question {{ loop.index }}{% if item and item.subcompetency %} · {{ item.subcompetency.name }}{% endif %}</div>
+          <p class="fw-semibold" style="white-space:pre-line">{{ item.prompt if item else '' }}</p>
+          <h2 class="h6">Student answer</h2>
+          <div class="border rounded-3 p-3 bg-light mb-3" style="white-space:pre-line">{{ response.response_text or '(no answer)' }}</div>
+          <div class="row g-3 align-items-start">
+            <div class="col-md-8">
+              {% if row.ai_score is not none %}
+                <div><strong>AI score:</strong> {{ row.ai_score }}/{{ item.max_score if item else response.max_score }}</div>
+                {% if row.ai_note %}<div class="small text-muted">{{ row.ai_note }}</div>{% endif %}
+              {% else %}
+                <div class="text-muted small">No AI score yet.</div>
+              {% endif %}
+            </div>
+            <div class="col-md-4">
+              <label class="form-label" for="score_{{ response.id }}">Your score (0–{{ item.max_score if item else response.max_score }})</label>
+              <input class="form-control" type="number" step="0.5" min="0" max="{{ item.max_score if item else response.max_score }}" id="score_{{ response.id }}" name="score_{{ response.id }}" value="{{ response.score if response.score is not none else (row.ai_score if row.ai_score is not none else '') }}" required>
+            </div>
+          </div>
+        </div>
+      </div>
+    {% endfor %}
+    <button class="btn btn-primary" type="submit"><i class="fas fa-check me-1" aria-hidden="true"></i>Confirm scores</button>
+  </form>
+</div>
+{% endblock %}

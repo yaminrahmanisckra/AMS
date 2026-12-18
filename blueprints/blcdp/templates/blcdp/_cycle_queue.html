@@ -1,0 +1,123 @@
+<div class="card mb-4">
+  <div class="card-body">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+      <h2 class="h5 lcdp-section-title mb-0"><span class="lcdp-section-icon"><i class="fas fa-sync-alt" aria-hidden="true"></i></span>Cycle queue</h2>
+      <form method="get" class="d-flex flex-wrap gap-2 align-items-center">
+        <div class="btn-group btn-group-sm" role="group" aria-label="Which students">
+          <a class="btn {{ 'btn-primary' if cycle_show == 'mine' else 'btn-outline-primary' }}" href="{{ url_for('blcdp.teacher_dashboard', show='mine', stage_id=cycle_stage_filter) }}">Waiting on me ({{ cycle_waiting_count }})</a>
+          <a class="btn {{ 'btn-primary' if cycle_show == 'all' else 'btn-outline-primary' }}" href="{{ url_for('blcdp.teacher_dashboard', show='all', stage_id=cycle_stage_filter) }}">All students ({{ cycle_total }})</a>
+        </div>
+        <input type="hidden" name="show" value="{{ cycle_show }}">
+        <label class="visually-hidden" for="cycle_stage_filter">Level</label>
+        <select class="form-select form-select-sm" id="cycle_stage_filter" name="stage_id" onchange="this.form.submit()" style="width:auto">
+          <option value="">All levels</option>
+          {% for stage in cycle_stages %}<option value="{{ stage.id }}" {{ 'selected' if cycle_stage_filter == stage.id }}>{{ stage.name }}</option>{% endfor %}
+        </select>
+      </form>
+    </div>
+    <p class="small text-muted">Each student moves through: test → AI + teacher scoring → plan → tasks → next round. Steps that need you are listed first.</p>
+
+    {% if cycle_rows %}
+    <div class="table-responsive">
+      <table class="table align-middle mb-0">
+        <thead><tr><th scope="col">Student</th><th scope="col">Level · round</th><th scope="col">Step</th><th scope="col">Waiting on</th><th scope="col">Action</th></tr></thead>
+        <tbody>
+        {% for row in cycle_rows %}
+          {% set cycle = row.cycle %}{% set da = cycle.diagnostic_assignment %}
+          <tr>
+            <td>{{ cycle.student.full_name if cycle.student else 'Student' }}<div class="small text-muted">{{ cycle.student.username if cycle.student else '' }}</div></td>
+            <td>{{ cycle.stage.name if cycle.stage else '—' }}<div class="small text-muted">Round {{ cycle.round_number }}</div></td>
+            <td>
+              {{ row.label }}{% if row.status == 'tasks_in_progress' %} {{ row.tasks_done }}/{{ row.tasks_total }}{% endif %}
+              <div class="small text-muted" aria-hidden="true">{% for step in cycle_steps %}<span class="{{ 'fw-bold text-success' if loop.index0 < row.step_index else ('fw-bold' if loop.index0 == row.step_index else '') }}">{{ step }}</span>{{ ' › ' if not loop.last }}{% endfor %}</div>
+            </td>
+            <td>
+              {% if row.waiting_on == 'teacher' %}<span class="badge bg-warning text-dark">You</span>
+              {% elif row.waiting_on == 'ai' %}<span class="badge bg-info text-dark">AI</span>
+              {% else %}<span class="badge bg-light text-dark border">Student</span>{% endif %}
+            </td>
+            <td class="text-nowrap">
+              {% if row.status == 'test_preparing' %}
+                {% if da.status in ('pending_generation', 'generation_failed') %}
+                  <form method="post" action="{{ url_for('blcdp.generate_diagnostic_draft', assignment_id=da.id) }}" class="d-inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="btn btn-sm btn-primary" type="submit">{{ 'Retry AI test' if da.status == 'generation_failed' else 'Generate test' }}</button>
+                  </form>
+                {% elif da.status == 'review' %}
+                  <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.review_diagnostic_draft', assignment_id=da.id) }}">Review test</a>
+                {% else %}<span class="small text-muted">AI is writing the test</span>{% endif %}
+              {% elif row.status == 'test_in_progress' %}
+                <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.monitor_diagnostic_attempt', assignment_id=da.id) }}">Watch live</a>
+              {% elif row.status == 'test_ready' %}
+                <span class="small text-muted">Student has not started</span>
+              {% elif row.status in ('scoring', 'score_review') %}
+                <a class="btn btn-sm {{ 'btn-primary' if row.status == 'score_review' else 'btn-outline-primary' }}" href="{{ url_for('blcdp.review_diagnostic_scores', attempt_id=cycle.attempt_id) }}">{{ 'Confirm scores' if row.status == 'score_review' else 'Score now' }}</a>
+                {% if row.job_failed %}<div class="small text-danger">AI scoring failed</div>{% endif %}
+              {% elif row.status == 'plan_drafting' %}
+                <form method="post" action="{{ url_for('blcdp.teacher_create_development_plan', attempt_id=cycle.attempt_id) }}" class="d-inline">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button class="btn btn-sm btn-primary" type="submit">Draft plan with AI</button>
+                </form>
+                <a class="btn btn-sm btn-link" href="{{ url_for('blcdp.assessment_report', attempt_id=cycle.attempt_id) }}">Diagnosis</a>
+              {% elif row.status == 'plan_review' %}
+                <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.development_plan', plan_id=cycle.plan_id) }}">Review plan</a>
+              {% elif row.status == 'tasks_in_progress' %}
+                {% if row.pending_evaluations %}
+                  <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.review_ai_evaluation', evaluation_id=row.pending_evaluations[0].id) }}">Review task{% if row.pending_evaluations|length > 1 %}s ({{ row.pending_evaluations|length }}){% endif %}</a>
+                {% else %}
+                  <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.development_plan', plan_id=cycle.plan_id) }}">{{ 'Decide next step' if row.waiting_on == 'teacher' else 'View plan' }}</a>
+                {% endif %}
+              {% elif row.status == 'completed' %}
+                <form method="post" action="{{ url_for('blcdp.assign_assessment') }}" class="d-inline-flex gap-1">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="test_mode" value="ai_personalized">
+                  <input type="hidden" name="target" value="individual">
+                  <input type="hidden" name="clipboard_allowed" value="1">
+                  <input type="hidden" name="student_user_id" value="{{ cycle.student_user_id }}">
+                  <label class="visually-hidden" for="next_stage_{{ cycle.id }}">Level for the next round</label>
+                  <select class="form-select form-select-sm" id="next_stage_{{ cycle.id }}" name="stage_id" style="width:auto">
+                    {% for stage in cycle_stages %}<option value="{{ stage.id }}" {{ 'selected' if stage.id == cycle.stage_id }}>{{ stage.name }}</option>{% endfor %}
+                  </select>
+                  <button class="btn btn-sm btn-primary" type="submit">Start next round</button>
+                </form>
+                {% if cycle.closure_note %}<div class="small text-muted">Closed: {{ cycle.closure_note }}</div>{% endif %}
+              {% endif %}
+              {% if row.status in ('plan_drafting', 'tasks_in_progress') or row.can_delete_test or row.can_delete_plan %}
+                <details class="mt-1"><summary class="small text-muted">More actions</summary>
+                  {% if row.status in ('plan_drafting', 'tasks_in_progress') %}
+                  <form method="post" action="{{ url_for('blcdp.close_learning_cycle', cycle_id=cycle.id) }}" class="mt-1">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <label class="visually-hidden" for="closure_note_{{ cycle.id }}">Why close this round</label>
+                    <input class="form-control form-control-sm mb-1" id="closure_note_{{ cycle.id }}" name="closure_note" placeholder="Why close this round?" required>
+                    <button class="btn btn-sm btn-outline-secondary" type="submit">Close round</button>
+                  </form>
+                  {% endif %}
+                  {% if row.can_delete_plan %}
+                    {% set pi = row.plan_impact %}
+                    <form method="post" action="{{ url_for('blcdp.delete_development_plan', plan_id=cycle.plan_id) }}" class="mt-1" onsubmit="return confirm('Delete this plan permanently? Its {{ pi.tasks }} task(s){% if pi.submissions %} and {{ pi.submissions }} submitted piece(s) of student work{% endif %} will be deleted. This cannot be undone.')">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <button class="btn btn-sm btn-outline-danger" type="submit"><i class="fas fa-trash-alt me-1" aria-hidden="true"></i>Delete plan</button>
+                    </form>
+                  {% endif %}
+                  {% if row.can_delete_test %}
+                    {% set ti = row.test_impact %}
+                    <form method="post" action="{{ url_for('blcdp.delete_diagnostic_assignment', assignment_id=da.id) }}" class="mt-1" onsubmit="return confirm('Delete this test and this whole round permanently?{% if ti.answered %} The student’s answers and scores{% if ti.plans %}, the plan, its {{ ti.tasks }} task(s){% if ti.submissions %} and {{ ti.submissions }} submitted piece(s) of work{% endif %}{% endif %} will be deleted.{% endif %} This cannot be undone.')">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <button class="btn btn-sm btn-outline-danger" type="submit"><i class="fas fa-trash-alt me-1" aria-hidden="true"></i>Delete test</button>
+                    </form>
+                  {% endif %}
+                </details>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% elif cycle_total %}
+      <p class="text-muted mb-0">Nothing is waiting on you right now. <a href="{{ url_for('blcdp.teacher_dashboard', show='all') }}">See all students</a>.</p>
+    {% else %}
+      <p class="text-muted mb-0">No student has started a round yet. <a href="{{ url_for('blcdp.assign_assessment') }}">Assign a diagnostic test</a> to begin.</p>
+    {% endif %}
+  </div>
+</div>

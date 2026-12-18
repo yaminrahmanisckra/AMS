@@ -21,6 +21,7 @@ from blueprints.mock_trial_simulator.models import (
     replace_enabled_courses,
     resolve_cast,
     session_is_mock_trial_enabled,
+    unlocked_exhibits_for_score,
     unlocked_witnesses_for_score,
 )
 from blueprints.student_management.models import Student as StudentMgmt
@@ -1412,3 +1413,220 @@ def test_teacher_can_add_and_delete_witnesses(
     assert deleted.status_code == 200
     with app.app_context():
         assert len(db.session.get(MockTrialCase, case_id).witnesses) == 0
+
+
+def test_quiz_score_weights_each_question_by_its_marks():
+    pack = normalize_quiz_pack({
+        'questions': [
+            dict(SAMPLE_QUIZ['questions'][0], marks=3),
+            dict(SAMPLE_QUIZ['questions'][1], marks='1'),
+            {'id': 'q3', 'prompt': 'No marks given?', 'choices': ['A', 'B'], 'answer': 'A'},
+        ],
+    })
+    questions = pack['questions']
+    assert [q['marks'] for q in questions] == [3, 1, 1]
+    assert normalize_quiz_pack({'questions': [dict(SAMPLE_QUIZ['questions'][0], marks=0)]})['questions'][0]['marks'] == 1
+    score, passed, results, _ = grade_discovery_quiz(
+        questions,
+        {'q1': 'Search and seizure, and the search witnesses', 'q2': 'Dying declarations', 'q3': 'B'},
+        60,
+    )
+    assert results == {'q1': True, 'q2': False, 'q3': False}
+    assert score == 60  # 3 of 5 marks
+    assert passed is True
+    pub = public_quiz(questions)
+    assert pub[0]['marks'] == 3
+    assert 'answer_label' not in pub[0]
+
+
+def test_teacher_saves_marks_and_test_runs_quiz_without_saving(
+    app, client, teacher_user, class_session_w1, windows,
+):
+    session_id = class_session_w1['session_id']
+    login_client(client, teacher_user['username'], window_id=windows['w1_id'])
+    case_id = _publish_generated(app, client, session_id, teacher_user)
+    with app.app_context():
+        case = db.session.get(MockTrialCase, case_id)
+        case.set_quiz_pack(SAMPLE_QUIZ)
+        for witness in case.witnesses:
+            witness.unlock_min_score = 75 if witness.name == 'Fatema Begum' else 90
+        for index, exhibit in enumerate(case.exhibits):
+            exhibit.unlock_min_score = 90 if index == 0 else 50
+        locked_title = case.exhibits[0].title
+        db.session.commit()
+
+    form = {
+        'action': 'save_quiz',
+        'quiz_pass_score': '60',
+        'quiz_id': ['q1', 'q2'],
+    }
+    for qid, question in (('q1', SAMPLE_QUIZ['questions'][0]), ('q2', SAMPLE_QUIZ['questions'][1])):
+        form[f'quiz_{qid}_prompt'] = question['prompt']
+        for index, choice in enumerate(question['choices'], start=1):
+            form[f'quiz_{qid}_c{index}'] = choice
+        form[f'quiz_{qid}_answer_index'] = '1'
+        form[f'quiz_{qid}_side'] = 'both'
+    form['quiz_q1_marks'] = '3'
+    form['quiz_q2_marks'] = '1'
+    client.post(f'/mock-trial-simulator/case/{case_id}', data=form, follow_redirects=True)
+    with app.app_context():
+        case = db.session.get(MockTrialCase, case_id)
+        assert [q['marks'] for q in case.quiz_pack()['questions']] == [3, 1]
+        quiz_before = case.quiz_json
+
+    page = client.get(f'/mock-trial-simulator/case/{case_id}?panel=quiz').get_data(as_text=True)
+    assert 'name="quiz_q1_marks"' in page
+    assert 'Test run' in page
+
+    # q1 right (3 of 4 marks = 75%): pass, Fatema (75%) unlocks, 90% witnesses stay locked.
+    rv = client.post(
+        f'/mock-trial-simulator/case/{case_id}',
+        data={
+            'action': 'test_quiz',
+            'panel': 'quiz',
+            'test_side': 'prosecution',
+            'tq_q1': SAMPLE_QUIZ['questions'][0]['choices'][0],
+            'tq_q2': 'Dying declarations',
+        },
+    )
+    assert rv.status_code == 200
+    html = rv.get_data(as_text=True)
+    assert '3/4 নম্বর · 75%' in html
+    assert 'Pass' in html
+    assert 'সঠিক উত্তর: Discovery of fact in consequence of information' in html
+    result = html.split('id="mts-quiz-test-result"', 1)[1]
+    fatema_row = result.split('Fatema Begum', 1)[1].split('</tr>', 1)[0]
+    assert 'Unlocked' in fatema_row
+    locked_row = result.split(locked_title, 1)[1].split('</tr>', 1)[0]
+    assert 'Locked' in locked_row and 'Unlocked' not in locked_row
+
+    with app.app_context():
+        case = db.session.get(MockTrialCase, case_id)
+        assert case.quiz_json == quiz_before
+        assert all(not petition.quiz_attempted() for petition in case.petitions)
+
+
+def test_each_side_has_its_own_unlock_score_for_witnesses_and_exhibits(
+    app, client, teacher_user, class_session_w1, windows,
+):
+    session_id = class_session_w1['session_id']
+    login_client(client, teacher_user['username'], window_id=windows['w1_id'])
+    case_id = _publish_generated(app, client, session_id, teacher_user)
+    with app.app_context():
+        case = db.session.get(MockTrialCase, case_id)
+        case.set_quiz_pack(SAMPLE_QUIZ)
+        fatema = next(w for w in case.witnesses if w.name == 'Fatema Begum')
+        io = next(w for w in case.witnesses if w.role == WITNESS_IO)
+        exhibit = case.exhibits[0]
+        ids = (fatema.id, io.id, exhibit.id)
+        exhibit_title = exhibit.title
+        db.session.commit()
+    fatema_id, io_id, exhibit_id = ids
+
+    rv = client.post(
+        f'/mock-trial-simulator/case/{case_id}',
+        data={
+            'action': 'save',
+            'panel': 'witnesses',
+            f'w{fatema_id}_prosecution_unlock_score': '0',
+            f'w{fatema_id}_defence_unlock_score': '80',
+            f'w{io_id}_defence_unlock_score': '90',
+            f'e{exhibit_id}_produced_by': 'prosecution',
+            f'e{exhibit_id}_prosecution_unlock_score': '10',
+            f'e{exhibit_id}_defence_unlock_score': '95',
+        },
+        follow_redirects=True,
+    )
+    assert rv.status_code == 200
+    with app.app_context():
+        case = db.session.get(MockTrialCase, case_id)
+        fatema = db.session.get(MockTrialWitness, fatema_id)
+        assert (fatema.prosecution_unlock_score, fatema.defence_unlock_score) == (0, 80)
+        # IO / expert stay open to both teams.
+        assert db.session.get(MockTrialWitness, io_id).defence_unlock_score is None
+
+        def names(score, side):
+            return {item['name'] for item in unlocked_witnesses_for_score(case, score, side)}
+
+        def exhibits(score, side):
+            return {item.title for item in unlocked_exhibits_for_score(case, score, side)}
+
+        assert 'Fatema Begum' in names(0, 'prosecution')
+        assert 'Fatema Begum' not in names(79, 'defence')
+        assert 'Fatema Begum' in names(80, 'defence')
+        assert 'SI Hasan' in names(0, 'defence')
+        assert exhibit_title in exhibits(10, 'prosecution')
+        assert exhibit_title not in exhibits(90, 'defence')
+        assert exhibit_title in exhibits(95, 'defence')
+
+    page = client.get(f'/mock-trial-simulator/case/{case_id}?panel=exhibits').get_data(as_text=True)
+    assert f'name="e{exhibit_id}_defence_unlock_score" value="95"' in page
+
+    # Defence test run with 50%: Fatema (80% for defence) and the exhibit (95%) stay locked.
+    html = client.post(
+        f'/mock-trial-simulator/case/{case_id}',
+        data={
+            'action': 'test_quiz',
+            'panel': 'quiz',
+            'test_side': 'defence',
+            'tq_q1': SAMPLE_QUIZ['questions'][0]['choices'][0],
+        },
+    ).get_data(as_text=True)
+    result = html.split('id="mts-quiz-test-result"', 1)[1]
+    assert 'Result (Defence)' in result
+    fatema_row = result.split('Fatema Begum', 1)[1].split('</tr>', 1)[0]
+    assert '80%' in fatema_row and 'Unlocked' not in fatema_row
+    exhibit_row = result.split(exhibit_title, 1)[1].split('</tr>', 1)[0]
+    assert '95%' in exhibit_row and 'Unlocked' not in exhibit_row
+
+
+def test_teacher_can_add_and_delete_exhibits(
+    app, client, teacher_user, class_session_w1, windows,
+):
+    session_id = class_session_w1['session_id']
+    login_client(client, teacher_user['username'], window_id=windows['w1_id'])
+    case_id = _publish_generated(app, client, session_id, teacher_user)
+    with app.app_context():
+        before = len(db.session.get(MockTrialCase, case_id).exhibits)
+
+    page = client.get(f'/mock-trial-simulator/case/{case_id}?panel=exhibits').get_data(as_text=True)
+    assert 'Add exhibit' in page
+
+    empty = client.post(
+        f'/mock-trial-simulator/case/{case_id}',
+        data={'action': 'add_exhibit', 'new_exhibit_title': '  '},
+        follow_redirects=True,
+    ).get_data(as_text=True)
+    assert 'Give the exhibit a title.' in empty
+
+    client.post(
+        f'/mock-trial-simulator/case/{case_id}',
+        data={
+            'action': 'add_exhibit',
+            'new_exhibit_title': 'Alibi receipt from sister’s village shop',
+            'new_exhibit_key': 'document',
+            'new_exhibit_produced_by': 'defence',
+            'new_exhibit_summary': 'Shop receipt dated the night of the incident.',
+            'new_exhibit_body': 'Receipt No. 44, 12 March 2026, 9.10 pm.',
+        },
+        follow_redirects=True,
+    )
+    with app.app_context():
+        case = db.session.get(MockTrialCase, case_id)
+        assert len(case.exhibits) == before + 1
+        added = case.exhibits[-1]
+        assert added.title.startswith('Alibi receipt')
+        assert (added.exhibit_key, added.produced_by) == ('document', 'defence')
+        assert added.body()['body'].startswith('Receipt No. 44')
+        assert added.unlock_min_score == 60
+        added_id = added.id
+        assert added.title in {item.title for item in unlocked_exhibits_for_score(case, 60, 'prosecution')}
+
+    rv = client.post(
+        f'/mock-trial-simulator/case/{case_id}',
+        data={'delete_exhibit_id': str(added_id)},
+        follow_redirects=True,
+    )
+    assert 'Exhibit removed.' in rv.get_data(as_text=True)
+    with app.app_context():
+        assert len(db.session.get(MockTrialCase, case_id).exhibits) == before

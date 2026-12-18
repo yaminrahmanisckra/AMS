@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Teacher Dashboard{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page lcdp-dashboard">
+{% set back_url = url_for('index') %}{% set back_label = 'Back to main dashboard' %}  {% include 'blcdp/_back.html' %}
+  <div class="lcdp-hero d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
+      <div><div class="small text-white-50 mb-1">TEACHER WORKSPACE</div><h1 class="h3 mb-1">LCDP Teacher Dashboard</h1><p class="mb-0 small">Legal Competency and Development Programme</p></div>
+    <div class="lcdp-hero-actions">
+      <a class="btn btn-light" href="{{ url_for('blcdp.assign_assessment') }}"><i class="fas fa-clipboard-check" aria-hidden="true"></i>Assign diagnostic test</a>
+      <a class="btn btn-outline-light" href="{{ url_for('blcdp.assign_task') }}"><i class="fas fa-tasks" aria-hidden="true"></i>Assign existing task</a>
+      <a class="btn btn-outline-light" href="{{ url_for('blcdp.teacher_task_queue') }}"><i class="fas fa-inbox" aria-hidden="true"></i>Review task queue</a>
+      <a class="btn btn-outline-light" href="{{ url_for('blcdp.messages') }}"><i class="fas fa-comments" aria-hidden="true"></i>Messages</a>
+    </div>
+  </div>
+  {% include 'blcdp/_cycle_queue.html' %}
+
+  <details class="mb-3">
+  <summary class="h6 mb-3" style="cursor:pointer">All lists: tasks, evaluations, AI jobs and tests</summary>
+  <div class="row g-3 mb-4">
+    <div class="col-md-4">
+      <div class="lcdp-stat">
+        <div class="lcdp-stat-label">Assigned tasks</div>
+        <div class="fs-3">{{ assignments | length }}</div>
+      </div>
+    </div>
+    <div class="col-md-4">
+      <div class="lcdp-stat">
+        <div class="lcdp-stat-label">Overdue tasks</div>
+        <div class="fs-3">{{ overdue_count }}</div>
+      </div>
+    </div>
+    <div class="col-md-4">
+      <div class="lcdp-stat">
+        <div class="lcdp-stat-label">Pending AI evaluations</div>
+        <div class="fs-3">{{ pending_evaluations | length }}</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-bolt" aria-hidden="true"></i></span>Priority follow-up</h2>
+      {% for assignment in urgent_assignments %}
+        <div class="border-top pt-2 mt-2 d-flex flex-wrap justify-content-between align-items-center gap-2 lcdp-row">
+          <span>{{ assignment.student.full_name if assignment.student else 'Student' }} — {{ assignment.task.title }}</span>
+          <span class="small text-muted">{{ assignment.status | replace('_', ' ') | title }}{% if assignment.due_at %} · Due {{ assignment.due_at.strftime('%Y-%m-%d') }}{% endif %}</span>
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.task_assignment', assignment_id=assignment.id) }}">Open</a>
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No tasks need follow-up.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-cogs" aria-hidden="true"></i></span>Background evaluation jobs</h2>
+      {% for job in evaluation_jobs %}
+        <div class="border-top pt-2 mt-2 d-flex justify-content-between align-items-center gap-2">
+          <span>Job {{ job.id }} · {{ job.status | replace('_', ' ') | title }}</span>
+          {% if job.status in ('awaiting_confirm', 'failed') %}
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.confirm_ai_evaluation', job_id=job.id) }}">{{ 'Retry' if job.status == 'failed' else 'Confirm' }}</a>
+          {% elif job.status == 'running' %}
+            <span class="small text-muted">Worker is processing</span>
+          {% else %}
+            <span class="small text-muted">Waiting for worker</span>
+          {% endif %}
+          {% if job.error_message %}<span class="small text-danger">{{ job.error_message }}</span>{% endif %}
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No background evaluation jobs.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-user-check" aria-hidden="true"></i></span>AI evaluations awaiting review</h2>
+      {% for evaluation in pending_evaluations[:10] %}
+        <div class="border-top pt-2 mt-2 d-flex justify-content-between align-items-center gap-2">
+          <span>{{ evaluation.student_name }} · {{ evaluation.confidence or 'unknown' }} confidence</span>
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.review_ai_evaluation', evaluation_id=evaluation.id) }}">Review</a>
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No AI evaluations awaiting review.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-file-alt" aria-hidden="true"></i></span>Assigned diagnostic tests</h2>
+      {% for assignment in diagnostic_assignments %}
+        <div class="border-top pt-2 mt-2 d-flex flex-wrap justify-content-between align-items-center gap-2 lcdp-row">
+          <span>
+            {{ assignment.student.full_name }} — {{ assignment.assessment.title }}
+            <span class="text-muted">({{ assignment.status | replace('_', ' ') | title }})</span>
+          </span>
+          {% if assignment.status == 'completed' and assignment.attempt_id %}
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.assessment_report', attempt_id=assignment.attempt_id) }}">Review result</a>
+          {% elif assignment.status == 'in_progress' and assignment.attempt_id %}
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.monitor_diagnostic_attempt', assignment_id=assignment.id) }}">Live monitor</a>
+          {% elif assignment.status in ('pending_generation', 'generation_failed') %}
+            <form method="post" action="{{ url_for('blcdp.generate_diagnostic_draft', assignment_id=assignment.id) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn btn-sm btn-primary" type="submit">
+                {{ 'Retry AI generation' if assignment.status == 'generation_failed' else 'Generate AI test' }}
+              </button>
+            </form>
+          {% elif assignment.status == 'generating' %}
+            <span class="badge text-bg-info">Generating</span>
+          {% elif assignment.status == 'review' %}
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.review_diagnostic_draft', assignment_id=assignment.id) }}">Review AI test</a>
+          {% endif %}
+          {% if assignment.assigned_by_user_id == current_user.id %}
+            <form method="post" action="{{ url_for('blcdp.delete_diagnostic_assignment', assignment_id=assignment.id) }}" onsubmit="return confirm('Delete this test permanently? Any answers, scores, plan, tasks and submitted work from it will be deleted. This cannot be undone.')">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn btn-sm btn-outline-danger" type="submit" aria-label="Delete test for {{ assignment.student.full_name }}"><i class="fas fa-trash-alt" aria-hidden="true"></i></button>
+            </form>
+          {% endif %}
+          {% if assignment.generation_error %}
+            <div class="w-100 small text-danger">{{ assignment.generation_error }}</div>
+          {% endif %}
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No diagnostic tests have been assigned yet.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-route" aria-hidden="true"></i></span>Development plans awaiting approval</h2>
+      {% for plan in plans[:10] %}
+        <div class="border-top pt-2 mt-2">
+          <a href="{{ url_for('blcdp.development_plan', plan_id=plan.id) }}">Plan {{ plan.id }} — Student {{ plan.student_user_id }}</a>
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No proposed plans awaiting approval.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-chart-pie" aria-hidden="true"></i></span>Recent task statuses</h2>
+      <div class="lcdp-status-list">
+        {% for status, count in status_counts.items() %}
+          <div class="lcdp-status-item">{{ status | replace('_', ' ') | title }} <strong>{{ count }}</strong></div>
+        {% else %}
+          <p class="text-muted mb-0">No task assignments found.</p>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  </details>
+
+  {% if can_see_governance %}
+    <div class="card">
+      <div class="card-body">
+        <h2 class="h6 lcdp-section-title"><span class="lcdp-section-icon"><i class="fas fa-flask" aria-hidden="true"></i></span>Research and governance</h2>
+        <p class="small text-muted">Pilot consent, validation studies, fairness events and reports. These run alongside the learning cycle and do not block it.</p>
+        <div class="d-flex flex-wrap gap-2">
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.pilot_status') }}">Pilot and consent</a>
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.validation_status') }}">Validation and fairness</a>
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.framework') }}">Competency framework</a>
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.export_report_csv') }}"><i class="fas fa-download me-1" aria-hidden="true"></i>Export CSV report</a>
+        </div>
+      </div>
+    </div>
+  {% else %}
+    <a class="btn btn-outline-primary" href="{{ url_for('blcdp.export_report_csv') }}"><i class="fas fa-download me-1" aria-hidden="true"></i>Export CSV report</a>
+  {% endif %}
+</div>
+{% endblock %}

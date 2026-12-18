@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}{{ assessment.title }}{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">{{ assessment.title }}</h1>
+  <p class="text-muted">{{ assessment.instructions }}</p>
+  <div class="alert alert-info">
+    Your answers are saved as you work and are visible to your teacher during the test.
+    Copy and paste are {{ 'allowed' if clipboard_allowed else 'blocked in answer fields' }}.
+    Browser controls cannot prevent screenshots, other devices, or manual retyping.
+  </div>
+  <div id="autosave-status" class="small text-muted mb-3" role="status" aria-live="polite">Your answers will save automatically.</div>
+
+  <form
+    id="assessment-form"
+    method="post"
+    action="{{ url_for('blcdp.submit_assessment', attempt_id=attempt.id) }}"
+    data-autosave-url="{{ url_for('blcdp.autosave_assessment_response', attempt_id=attempt.id) }}"
+    data-clipboard-allowed="{{ 'true' if clipboard_allowed else 'false' }}"
+  >
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+    {% for item in items %}
+      {% set saved = response_map.get(item.id) %}
+      <div
+        class="card mb-3 assessment-question"
+        data-item-id="{{ item.id }}"
+        data-item-type="{{ item.item_type }}"
+        data-paste-events="{{ saved.paste_events_count if saved else 0 }}"
+      >
+        <input
+          type="hidden"
+          class="paste-event-input"
+          name="paste_events_{{ item.id }}"
+          value="{{ saved.paste_events_count if saved else 0 }}"
+        >
+        <div class="card-body">
+          <h2 class="h6">{{ loop.index }}. {{ item.prompt }}</h2>
+          {% if item.item_type == 'multiple_choice' %}
+            {% for option in item.options_list %}
+              <div class="form-check">
+                <input
+                  type="radio"
+                  class="form-check-input assessment-answer"
+                  name="item_{{ item.id }}"
+                  id="item_{{ item.id }}_{{ option.key }}"
+                  value="{{ option.key }}"
+                  {% if saved and saved.selected_option == option.key %}checked{% endif %}
+                  required
+                >
+                <label class="form-check-label" for="item_{{ item.id }}_{{ option.key }}">
+                  {{ option.key }}. {{ option.text }}
+                </label>
+              </div>
+            {% endfor %}
+          {% else %}
+            <textarea
+              data-paste-events="{{ saved.paste_events_count if saved else 0 }}"
+              class="form-control assessment-answer"
+              name="text_{{ item.id }}"
+              rows="4"
+              maxlength="5000"
+              required
+            >{{ saved.response_text if saved and saved.response_text else '' }}</textarea>
+          {% endif %}
+        </div>
+      </div>
+    {% endfor %}
+
+    <button class="btn btn-primary" type="submit">Submit diagnostic</button>
+  </form>
+</div>
+<script>
+  const assessmentForm = document.getElementById('assessment-form');
+  if (assessmentForm) {
+    const autosaveUrl = assessmentForm.dataset.autosaveUrl;
+    const clipboardAllowed = assessmentForm.dataset.clipboardAllowed === 'true';
+    const csrfToken = assessmentForm.querySelector('[name="csrf_token"]').value;
+    const saveStatus = document.getElementById('autosave-status');
+
+    const saveQuestion = async (question) => {
+      const itemId = Number(question.dataset.itemId);
+      const isMultipleChoice = question.dataset.itemType === 'multiple_choice';
+      const selected = isMultipleChoice
+        ? question.querySelector('input[type="radio"]:checked')
+        : null;
+      const textAnswer = isMultipleChoice ? null : question.querySelector('textarea');
+      const payload = {
+        item_id: itemId,
+        selected_option: selected ? selected.value : null,
+        response_text: textAnswer ? textAnswer.value : null,
+        paste_events: Number(question.dataset.pasteEvents || 0),
+      };
+      saveStatus.textContent = 'Saving answers...';
+      try {
+        const response = await fetch(autosaveUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRFToken': csrfToken,
+          },
+          body: JSON.stringify(payload),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not save this answer.');
+        saveStatus.textContent = `Saved at ${new Date(result.updated_at).toLocaleTimeString()}`;
+      } catch (error) {
+        saveStatus.textContent = `Answer not saved: ${error.message}`;
+      }
+    };
+
+    const scheduleSave = (question, immediate = false) => {
+      window.clearTimeout(question.saveTimer);
+      question.saveTimer = window.setTimeout(
+        () => saveQuestion(question),
+        immediate ? 0 : 700,
+      );
+    };
+
+    assessmentForm.querySelectorAll('textarea.assessment-answer').forEach((answer) => {
+      answer.addEventListener('input', () => scheduleSave(answer.closest('.assessment-question')));
+      answer.addEventListener('blur', () => scheduleSave(answer.closest('.assessment-question'), true));
+    });
+    assessmentForm.querySelectorAll('input.assessment-answer[type="radio"]').forEach((answer) => {
+      answer.addEventListener('change', () => scheduleSave(answer.closest('.assessment-question'), true));
+    });
+
+    assessmentForm.addEventListener('copy', (event) => {
+      if (!clipboardAllowed && event.target.closest('.assessment-answer')) {
+        event.preventDefault();
+        saveStatus.textContent = 'Copying is disabled for this test.';
+      }
+    });
+    assessmentForm.addEventListener('cut', (event) => {
+      if (!clipboardAllowed && event.target.closest('.assessment-answer')) {
+        event.preventDefault();
+        saveStatus.textContent = 'Cutting text is disabled for this test.';
+      }
+    });
+    assessmentForm.addEventListener('paste', (event) => {
+      const answer = event.target.closest('textarea.assessment-answer');
+      if (!answer) return;
+      const question = answer.closest('.assessment-question');
+      question.dataset.pasteEvents = String(Number(question.dataset.pasteEvents || 0) + 1);
+      question.querySelector('.paste-event-input').value = question.dataset.pasteEvents;
+      if (!clipboardAllowed) {
+        event.preventDefault();
+        saveStatus.textContent = 'Pasting is disabled for this test.';
+        scheduleSave(question, true);
+        return;
+      }
+      window.setTimeout(() => scheduleSave(question, true), 0);
+    });
+  }
+</script>
+{% endblock %}

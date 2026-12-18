@@ -39,6 +39,7 @@ features:
   admission_exam: true
   remuneration: true
   leave_application: true
+  blcdp: true
 
 academic_exam_rows:
   - [ssc, "S.S.C. / Equivalent"]

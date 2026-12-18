@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Controlled Pilot{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Controlled Pilot Readiness</h1>
+
+  <form method="post" action="{{ url_for('blcdp.create_pilot') }}" class="card mb-4">
+    <div class="card-body">
+      <h2 class="h5">Create pilot record</h2>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="row g-2">
+        <div class="col-md-4">
+          <input class="form-control" name="code" value="mvp-pilot" aria-label="Pilot code">
+        </div>
+        <div class="col-md-5">
+          <input class="form-control" name="name" value="BLCDP Controlled MVP Pilot" aria-label="Pilot name">
+        </div>
+        <div class="col-md-2">
+          <input class="form-control" name="target_participants" type="number" min="0" value="30" aria-label="Target participants">
+        </div>
+        <div class="col-md-1">
+          <button class="btn btn-primary" type="submit">Create</button>
+        </div>
+      </div>
+    </div>
+  </form>
+
+  {% for pilot in pilots %}
+    {% set state = readiness[pilot.id] %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">{{ pilot.name }}</h2>
+        <p>Status: <strong>{{ pilot.status | replace('_', ' ') | title }}</strong></p>
+        <form method="post" action="{{ url_for('blcdp.update_pilot_readiness', pilot_id=pilot.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          {% for item in readiness_items %}
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="{{ pilot.id }}_{{ item }}" name="{{ item }}" {% if state[item] %}checked{% endif %}>
+              <label class="form-check-label" for="{{ pilot.id }}_{{ item }}">
+                {{ item | replace('_', ' ') | title }}
+              </label>
+            </div>
+          {% endfor %}
+          <div class="mt-3">
+            <label class="form-label" for="retention_days_{{ pilot.id }}">Evidence retention period (days)</label>
+            <input class="form-control" id="retention_days_{{ pilot.id }}" name="evidence_retention_days" type="number" min="1" max="3650" value="{{ state.get('evidence_retention_days', '') }}" required>
+            <div class="form-text">Student submissions and diagnostic evidence are purged after this period once participation is withdrawn and no other pilot is active.</div>
+          </div>
+          <div class="mt-3">
+            <label class="form-label" for="consent_notice_{{ pilot.id }}">Student privacy and consent notice</label>
+            <textarea class="form-control" id="consent_notice_{{ pilot.id }}" name="consent_notice" minlength="50" maxlength="5000" rows="4" required>{{ state.get('consent_notice', '') }}</textarea>
+            <div class="form-text">Explain purpose, data collected, who can review it, retention and deletion, voluntary participation, and withdrawal rights.</div>
+          </div>
+          <button class="btn btn-primary mt-3" type="submit">Update readiness</button>
+        </form>
+        {% if assignable_students %}
+          <form method="post" action="{{ url_for('blcdp.invite_pilot_participants', pilot_id=pilot.id) }}" class="border-top mt-4 pt-3">
+            <h3 class="h6">Invite pilot participants</h3>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label class="form-label" for="pilot_students_{{ pilot.id }}">Students</label>
+            <select class="form-select" id="pilot_students_{{ pilot.id }}" name="student_user_ids" multiple size="6" required>
+              {% for student, user in assignable_students %}
+                <option value="{{ user.id }}">{{ student.name }} · {{ student.student_id }} · {{ student.batch or 'No batch' }}</option>
+              {% endfor %}
+            </select>
+            <button class="btn btn-outline-primary btn-sm mt-2" type="submit">Send invitations</button>
+          </form>
+        {% endif %}
+        <div class="border-top mt-4 pt-3">
+          <h3 class="h6">Participants</h3>
+          {% for participant in participants[pilot.id] %}
+            <div class="small border-top py-2">
+              {{ participant.student.full_name if participant.student else 'Student #' ~ participant.student_user_id }}
+              <span class="text-muted">— {{ participant.consent_status | title }}</span>
+            </div>
+          {% else %}
+            <p class="small text-muted mb-0">No participants invited yet.</p>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+  {% else %}
+    <div class="alert alert-info">No controlled pilot record exists.</div>
+  {% endfor %}
+</div>
+{% endblock %}

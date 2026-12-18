@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Assign BLCDP Diagnostic Test{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <h1 class="h3 mb-0">Assign a Diagnostic Test</h1>
+    <a class="btn btn-outline-secondary" href="{{ url_for('blcdp.teacher_dashboard') }}">Teacher dashboard</a>
+  </div>
+
+  {% if not students %}
+    <div class="alert alert-warning">No student accounts are linked to the student roster yet.</div>
+  {% else %}
+    <form method="post" class="card">
+      <div class="card-body">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="mb-3">
+          <label for="test_mode" class="form-label">Test content</label>
+          <select class="form-select" id="test_mode" name="test_mode" required>
+            {% if stages %}
+              <option value="ai_personalized" selected>Generate an individual AI test draft for each student</option>
+            {% else %}
+              <option value="ai_personalized" disabled>AI generation unavailable: no active levels</option>
+            {% endif %}
+            <option value="shared">Assign an existing published test</option>
+          </select>
+          <div class="form-text">AI drafts are generated separately for each student and require teacher approval before students can access them.</div>
+        </div>
+
+        <div class="mb-3" id="ai-stage-target">
+          <label for="stage_id" class="form-label">Educational level for the generated test</label>
+          <select class="form-select" id="stage_id" name="stage_id" {% if not stages %}disabled{% endif %}>
+            {% for stage in stages %}
+              <option value="{{ stage.id }}">{{ stage.name }} ({{ stage.code }})</option>
+            {% endfor %}
+          </select>
+          <div class="form-text">The selected level guides the vocabulary, question complexity, and competency expectations.</div>
+        </div>
+
+        <div class="mb-3">
+          <label for="target" class="form-label">Assign to</label>
+          <select class="form-select" id="target" name="target" required>
+            <option value="individual">One student</option>
+            <option value="selected">Select multiple students</option>
+            <option value="cohort">A cohort (batch)</option>
+          </select>
+        </div>
+
+        <div class="mb-3" id="individual-target">
+          <label for="student_user_id" class="form-label">Student</label>
+          <input class="form-control mb-2" type="search" id="student-search" placeholder="Search by student name or ID" autocomplete="off" aria-controls="student_user_id">
+          <select class="form-select" id="student_user_id" name="student_user_id">
+            <option value="">Select a student</option>
+            {% for student, user in students %}
+              <option value="{{ user.id }}">{{ student.name }} ({{ student.student_id }})</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <fieldset class="mb-3" id="selected-target" hidden disabled>
+          <legend class="form-label">Select students</legend>
+          <div class="form-check mb-2">
+            <input class="form-check-input" type="checkbox" id="select-all-students">
+            <label class="form-check-label" for="select-all-students">Select all students</label>
+          </div>
+          <div class="border rounded p-2" style="max-height: 16rem; overflow-y: auto;">
+            {% for student, user in students %}
+              <div class="form-check">
+                <input class="form-check-input selected-student-checkbox" type="checkbox" name="student_user_ids" value="{{ user.id }}" id="student-{{ user.id }}">
+                <label class="form-check-label" for="student-{{ user.id }}">{{ student.name }} ({{ student.student_id }})</label>
+              </div>
+            {% endfor %}
+          </div>
+        </fieldset>
+
+        <div class="mb-3" id="cohort-target" hidden>
+          <label for="batch" class="form-label">Cohort / batch</label>
+          <select class="form-select" id="batch" name="batch" disabled>
+            <option value="">Select a cohort</option>
+            {% for batch in batches %}
+              <option value="{{ batch }}">{{ batch }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="mb-3" id="shared-test-target" hidden>
+          <label for="assessment_id" class="form-label">Diagnostic test</label>
+          <select class="form-select" id="assessment_id" name="assessment_id" disabled>
+            <option value="">Select a test</option>
+            {% for assessment in assessments %}
+              <option value="{{ assessment.id }}">{{ assessment.title }}</option>
+            {% endfor %}
+          </select>
+          {% if not assessments %}
+            <div class="form-text">No shared published tests are available. AI-generated tests can still be queued.</div>
+          {% endif %}
+        </div>
+
+        <div class="mb-3">
+          <label for="clipboard_allowed" class="form-label">Copy/paste in the test</label>
+          <select class="form-select" id="clipboard_allowed" name="clipboard_allowed">
+            <option value="1" selected>Allow copy and paste</option>
+            <option value="0">Block copy and paste in answer fields</option>
+          </select>
+          <div class="form-text">This browser-level setting is limited to the test page and cannot prevent screenshots, other devices, or manual retyping.</div>
+        </div>
+
+        <div class="mb-3">
+          <label for="due_date" class="form-label">Due date <span class="text-muted">(optional)</span></label>
+          <input class="form-control" type="date" id="due_date" name="due_date">
+        </div>
+
+        <button class="btn btn-primary" id="submit-assignment" type="submit">Queue AI test drafts</button>
+      </div>
+    </form>
+  {% endif %}
+</div>
+
+<script>
+  const targetSelect = document.getElementById('target');
+  if (targetSelect) {
+    const individualTarget = document.getElementById('individual-target');
+    const selectedTarget = document.getElementById('selected-target');
+    const cohortTarget = document.getElementById('cohort-target');
+    const studentSelect = document.getElementById('student_user_id');
+    const studentSearch = document.getElementById('student-search');
+    const selectedStudentCheckboxes = Array.from(document.querySelectorAll('.selected-student-checkbox'));
+    const selectAllStudents = document.getElementById('select-all-students');
+    const batchSelect = document.getElementById('batch');
+    const testModeSelect = document.getElementById('test_mode');
+    const aiStageTarget = document.getElementById('ai-stage-target');
+    const stageSelect = document.getElementById('stage_id');
+    const sharedTestTarget = document.getElementById('shared-test-target');
+    const assessmentSelect = document.getElementById('assessment_id');
+    const submitButton = document.getElementById('submit-assignment');
+    const updateTarget = () => {
+      const isIndividual = targetSelect.value === 'individual';
+      const isSelected = targetSelect.value === 'selected';
+      const isCohort = targetSelect.value === 'cohort';
+      individualTarget.hidden = !isIndividual;
+      selectedTarget.hidden = !isSelected;
+      selectedTarget.disabled = !isSelected;
+      cohortTarget.hidden = !isCohort;
+      studentSelect.required = isIndividual;
+      studentSelect.disabled = !isIndividual;
+      studentSearch.disabled = !isIndividual;
+      selectedStudentCheckboxes.forEach((checkbox) => { checkbox.disabled = !isSelected; });
+      batchSelect.required = isCohort;
+      batchSelect.disabled = !isCohort;
+    };
+    studentSearch.addEventListener('input', () => {
+      const term = studentSearch.value.trim().toLocaleLowerCase();
+      Array.from(studentSelect.options).forEach((option, index) => {
+        if (index > 0) option.hidden = !option.textContent.toLocaleLowerCase().includes(term);
+      });
+      if (studentSelect.selectedOptions[0]?.hidden) studentSelect.value = '';
+    });
+    const updateTestMode = () => {
+      const isShared = testModeSelect.value === 'shared';
+      aiStageTarget.hidden = isShared;
+      stageSelect.required = !isShared;
+      stageSelect.disabled = isShared || !stageSelect.options.length;
+      sharedTestTarget.hidden = !isShared;
+      assessmentSelect.required = isShared;
+      assessmentSelect.disabled = !isShared;
+      submitButton.textContent = isShared ? 'Assign diagnostic test' : 'Queue AI test drafts';
+    };
+    selectAllStudents.addEventListener('change', () => {
+      selectedStudentCheckboxes.forEach((checkbox) => {
+        checkbox.checked = selectAllStudents.checked;
+      });
+    });
+    targetSelect.addEventListener('change', updateTarget);
+    testModeSelect.addEventListener('change', updateTestMode);
+    updateTarget();
+    updateTestMode();
+  }
+</script>
+{% endblock %}

@@ -267,6 +267,9 @@ class MockTrialWitness(db.Model):
     student_notes = db.Column(db.Text, nullable=True)
     is_unlocked = db.Column(db.Boolean, nullable=False, default=False)
     unlock_min_score = db.Column(db.Integer, nullable=False, default=60)
+    # Quiz score each team needs to see this item. NULL falls back to unlock_min_score.
+    prosecution_unlock_score = db.Column(db.Integer, nullable=True)
+    defence_unlock_score = db.Column(db.Integer, nullable=True)
     sort_order = db.Column(db.Integer, nullable=False, default=0)
 
     papers = db.relationship(
@@ -362,8 +365,12 @@ class MockTrialExhibit(db.Model):
     title = db.Column(db.String(200), nullable=False)
     summary = db.Column(db.Text, nullable=True)
     body_json = db.Column(db.Text, nullable=True)
+    produced_by = db.Column(db.String(20), nullable=False, default=SIDE_PROSECUTION)
     is_unlocked = db.Column(db.Boolean, nullable=False, default=False)
     unlock_min_score = db.Column(db.Integer, nullable=False, default=60)
+    # Quiz score each team needs to see this item. NULL falls back to unlock_min_score.
+    prosecution_unlock_score = db.Column(db.Integer, nullable=True)
+    defence_unlock_score = db.Column(db.Integer, nullable=True)
     sort_order = db.Column(db.Integer, nullable=False, default=0)
 
     def body(self):
@@ -495,6 +502,18 @@ def _as_bool(value, default=False):
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+QUIZ_MARKS_MAX = 100
+
+
+def _quiz_marks(value, default=1):
+    """Marks for one question: a whole number from 1 to QUIZ_MARKS_MAX."""
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(QUIZ_MARKS_MAX, number))
+
+
 def next_quiz_id(questions):
     highest = 0
     for item in questions or []:
@@ -551,6 +570,7 @@ def normalize_quiz_question(raw, fallback_id):
         'answer': _norm_answer(matched) if matched else '',
         'answer_label': matched,
         'side': side,
+        'marks': _quiz_marks(item.get('marks')),
     }
 
 
@@ -580,43 +600,69 @@ def normalize_quiz_pack(raw):
     }
 
 
-def unlocked_exhibits_for_score(case, score):
+UNLOCK_SIDES = (SIDE_PROSECUTION, SIDE_DEFENCE)
+
+
+def _clamp_score(raw):
+    if raw in (None, ''):
+        return None
+    try:
+        return max(0, min(100, int(raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+def side_unlock_score(item, side):
+    """The score set for this viewing side, or None when the teacher left it blank."""
+    if side not in UNLOCK_SIDES:
+        return None
+    return _clamp_score(getattr(item, f'{side}_unlock_score', None))
+
+
+def exhibit_unlock_need(exhibit, side=None):
+    own = side_unlock_score(exhibit, side)
+    if own is not None:
+        return own
+    return _clamp_score(getattr(exhibit, 'unlock_min_score', None)) or 0
+
+
+def unlocked_exhibits_for_score(case, score, side=None):
     score = int(score or 0)
     return [
         exhibit
         for exhibit in (case.exhibits or [])
-        if score >= int(getattr(exhibit, 'unlock_min_score', 0) or 0)
+        if score >= exhibit_unlock_need(exhibit, side)
     ]
 
 
-def witness_unlock_need(witness, case=None):
+def witness_unlock_need(witness, case=None, side=None):
     if is_official_prosecution_witness(witness):
         return 0
-    raw = getattr(witness, 'unlock_min_score', None)
-    if raw not in (None, ''):
-        try:
-            return max(0, min(100, int(raw)))
-        except (TypeError, ValueError):
-            pass
+    own = side_unlock_score(witness, side)
+    if own is not None:
+        return own
+    raw = _clamp_score(getattr(witness, 'unlock_min_score', None))
+    if raw is not None:
+        return raw
     pack = case.quiz_pack() if case else {}
     return int((pack or {}).get('witness_unlock_score') or (pack or {}).get('pass_score') or 60)
 
 
-def unlocked_witnesses_for_score(case, score):
+def unlocked_witnesses_for_score(case, score, side=None):
     score = int(score or 0)
     return [
         witness.public_identity()
         for witness in (case.witnesses or [])
-        if score >= witness_unlock_need(witness, case)
+        if score >= witness_unlock_need(witness, case, side)
     ]
 
 
-def locked_witness_unlocks(case, score):
+def locked_witness_unlocks(case, score, side=None):
     score = int(score or 0)
     return [
-        witness_unlock_need(witness, case)
+        witness_unlock_need(witness, case, side)
         for witness in (case.witnesses or [])
-        if score < witness_unlock_need(witness, case)
+        if score < witness_unlock_need(witness, case, side)
     ]
 
 
@@ -638,6 +684,8 @@ def quiz_questions_for_side(case, side):
             'prompt': item['prompt'],
             'choices': filled,
             'answer': item['answer'],
+            'answer_label': item.get('answer_label') or '',
+            'marks': _quiz_marks(item.get('marks')),
         })
     return out
 
@@ -659,6 +707,7 @@ def public_quiz(questions, answers=None, results=None):
             'prompt': item['prompt'],
             'choices': item['choices'],
             'given': answers.get(qid) or '',
+            'marks': _quiz_marks(item.get('marks')),
             'marked_correct': None,
         }
         if qid in results:
@@ -667,25 +716,77 @@ def public_quiz(questions, answers=None, results=None):
     return out
 
 
-def grade_discovery_quiz(questions, answers, pass_score=60):
-    """Score an attempt. Results say only whether each given answer was right."""
-    answers = answers or {}
-    total = len(questions or [])
+def quiz_total_marks(questions):
+    return sum(_quiz_marks((item or {}).get('marks')) for item in questions or [] if item)
+
+
+def quiz_earned_marks(questions, results):
+    results = results or {}
+    return sum(
+        _quiz_marks(item.get('marks'))
+        for item in questions or []
+        if item and results.get(item['id'])
+    )
+
+
+def quiz_percent(earned, total):
     if not total:
+        return 0
+    return int(round(100 * earned / total))
+
+
+def grade_discovery_quiz(questions, answers, pass_score=60):
+    """Score an attempt as a percentage of the marks the teacher gave each question.
+
+    Results say only whether each given answer was right.
+    """
+    answers = answers or {}
+    if not questions:
         return 0, False, {}, {}
-    correct = 0
     result_map = {}
     given_map = {}
     for item in questions:
         qid = item['id']
         given = answers.get(qid)
         given_map[qid] = given or ''
-        ok = bool(_norm_answer(given) and _norm_answer(given) == item.get('answer'))
-        result_map[qid] = ok
-        if ok:
-            correct += 1
-    score = int(round(100 * correct / total))
+        result_map[qid] = bool(_norm_answer(given) and _norm_answer(given) == item.get('answer'))
+    score = quiz_percent(quiz_earned_marks(questions, result_map), quiz_total_marks(questions))
     return score, score >= _pass_score(pass_score), result_map, given_map
+
+
+def min_marks_for_percent(need, total):
+    """Fewest marks out of total whose rounded percentage reaches need."""
+    need = int(need or 0)
+    for earned in range(0, int(total or 0) + 1):
+        if quiz_percent(earned, total) >= need:
+            return earned
+    return None
+
+
+def quiz_unlock_preview(case, score, side=None):
+    """What a counsel of this side with this score would see: witnesses and exhibits."""
+    score = int(score or 0)
+    witnesses = []
+    for witness in case.witnesses or []:
+        need = witness_unlock_need(witness, case, side)
+        witnesses.append({
+            'name': witness.name,
+            'role': witness.role,
+            'side': getattr(witness, 'called_by', None),
+            'official': is_official_prosecution_witness(witness),
+            'need': need,
+            'unlocked': score >= need,
+        })
+    exhibits = []
+    for exhibit in case.exhibits or []:
+        need = exhibit_unlock_need(exhibit, side)
+        exhibits.append({
+            'title': exhibit.title,
+            'side': getattr(exhibit, 'produced_by', None) or SIDE_PROSECUTION,
+            'need': need,
+            'unlocked': score >= need,
+        })
+    return {'witnesses': witnesses, 'exhibits': exhibits}
 
 
 def score_discovery_quiz(questions, answers, pass_score=60):
@@ -782,6 +883,52 @@ def delete_case_witness(case, witness_id):
     return True
 
 
+EXHIBIT_KEYS = (
+    ('seizure_list', 'Seizure list (জব্দ তালিকা)'),
+    ('postmortem', 'Post-mortem report'),
+    ('case_diary', 'Case diary'),
+    ('forensic', 'Forensic / chemical report'),
+    ('medical', 'Medical certificate'),
+    ('cctv', 'CCTV / photo / video note'),
+    ('document', 'Document'),
+    ('other', 'Other'),
+)
+
+
+def add_manual_exhibit(case, title, produced_by=SIDE_PROSECUTION, exhibit_key='other', summary=None, body=None):
+    """Teacher-created exhibit. Unlock scores follow the usual default until the teacher sets them."""
+    title = (title or '').strip()[:200]
+    if not title:
+        raise ValueError('Give the exhibit a title.')
+    keys = {key for key, _label in EXHIBIT_KEYS}
+    exhibit_key = (exhibit_key or '').strip()
+    sort_order = max((item.sort_order for item in (case.exhibits or [])), default=-1) + 1
+    exhibit = MockTrialExhibit(
+        exhibit_key=exhibit_key if exhibit_key in keys else 'other',
+        title=title,
+        summary=(summary or '').strip() or None,
+        produced_by=produced_by if produced_by in UNLOCK_SIDES else SIDE_PROSECUTION,
+        is_unlocked=False,
+        unlock_min_score=60,
+        sort_order=sort_order,
+    )
+    exhibit.set_body({'body': (body or '').strip()})
+    case.exhibits.append(exhibit)
+    return exhibit
+
+
+def delete_case_exhibit(case, exhibit_id):
+    try:
+        exhibit_id = int(exhibit_id)
+    except (TypeError, ValueError):
+        return False
+    exhibit = next((item for item in (case.exhibits or []) if item.id == exhibit_id), None)
+    if exhibit is None:
+        return False
+    case.exhibits.remove(exhibit)
+    return True
+
+
 def apply_cast(case, roster, prosecution_ids, defence_ids, witness_map):
     """Replace counsel teams and witness-player links. One student, one role."""
     roster_map = {}
@@ -860,6 +1007,8 @@ def apply_generated_pack(case, pack):
             'assigned_student_name': item.assigned_student_name,
             'student_notes': item.student_notes,
             'unlock_min_score': getattr(item, 'unlock_min_score', None),
+            'prosecution_unlock_score': getattr(item, 'prosecution_unlock_score', None),
+            'defence_unlock_score': getattr(item, 'defence_unlock_score', None),
         }
         for item in (case.witnesses or [])
     ]
@@ -913,6 +1062,9 @@ def apply_generated_pack(case, pack):
                     witness.unlock_min_score = max(0, min(100, int(leftover['unlock_min_score'])))
                 except (TypeError, ValueError):
                     pass
+            if not official:
+                witness.prosecution_unlock_score = _clamp_score(leftover.get('prosecution_unlock_score'))
+                witness.defence_unlock_score = _clamp_score(leftover.get('defence_unlock_score'))
             prior_cast.remove(leftover)
         case.witnesses.append(witness)
 
@@ -931,8 +1083,11 @@ def apply_generated_pack(case, pack):
             exhibit_key=(raw.get('exhibit_key') or 'other')[:50],
             title=title[:200],
             summary=(raw.get('summary') or '').strip() or None,
+            produced_by=raw.get('produced_by') if raw.get('produced_by') in UNLOCK_SIDES else SIDE_PROSECUTION,
             is_unlocked=False,
             unlock_min_score=max(0, min(100, min_score)),
+            prosecution_unlock_score=_clamp_score(raw.get('prosecution_unlock_score')),
+            defence_unlock_score=_clamp_score(raw.get('defence_unlock_score')),
             sort_order=index,
         )
         exhibit.set_body({'body': raw.get('body') or raw.get('summary') or ''})

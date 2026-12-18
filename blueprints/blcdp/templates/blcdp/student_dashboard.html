@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Student Dashboard{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+{% set back_url = url_for('student_dashboard') %}{% set back_label = 'Back to main dashboard' %}  {% include 'blcdp/_back.html' %}
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div><h1 class="h3 mb-1">My LCDP Development Dashboard</h1><p class="text-muted mb-0">Legal Competency and Development Programme</p></div>
+    <div class="d-flex flex-wrap gap-2"><a class="btn btn-outline-primary" href="{{ url_for('blcdp.messages', thread_type='student') }}">Teacher messages</a><a class="btn btn-primary" href="{{ url_for('blcdp.assessments') }}">View assigned tests</a></div>
+  </div>
+  {% if not is_student_account %}
+    <div class="alert alert-warning">
+      This account is not using the student role. Diagnostic tests appear only for the student account they were assigned to.
+    </div>
+  {% endif %}
+
+  {% if pilot_invitations %}
+    <div class="card border-primary mb-3">
+      <div class="card-body">
+        <h2 class="h5">Pilot participation</h2>
+        {% for participant in pilot_invitations %}
+          <div class="border-top pt-2 mt-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div>
+              <strong>{{ participant.pilot.name }}</strong>
+              <div class="small text-muted">{{ participant.consent_notice }}</div>
+              <div class="small text-muted mt-1">Retention period: {{ participant.evidence_retention_days or 'not set' }} days after withdrawal, subject to any other active pilot.</div>
+            </div>
+            {% if participant.consent_status == 'pending' %}
+              <div class="d-flex gap-2">
+                <form method="post" action="{{ url_for('blcdp.update_pilot_consent', pilot_id=participant.pilot_id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="consent" value="give">
+                  <button class="btn btn-sm btn-primary" type="submit">Agree to participate</button>
+                </form>
+                <form method="post" action="{{ url_for('blcdp.update_pilot_consent', pilot_id=participant.pilot_id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="consent" value="decline">
+                  <button class="btn btn-sm btn-outline-secondary" type="submit">Decline</button>
+                </form>
+              </div>
+            {% else %}
+              <form method="post" action="{{ url_for('blcdp.update_pilot_consent', pilot_id=participant.pilot_id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="consent" value="withdraw">
+                <button class="btn btn-sm btn-outline-danger" type="submit">Withdraw</button>
+              </form>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
+  {% include 'blcdp/_student_journey.html' %}
+
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5">Tests assigned by your teacher</h2>
+      {% for assignment in diagnostic_assignments %}
+        <div class="border-top pt-2 mt-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+          <div>
+            <strong>{{ assignment.assessment.title }}</strong>
+            <div class="text-muted">
+              {{ assignment.status | replace('_', ' ') | title }}
+              {% if assignment.due_at %} · Due {{ assignment.due_at.strftime('%Y-%m-%d') }}{% endif %}
+            </div>
+          </div>
+          {% if assignment.status == 'completed' and assignment.attempt_id %}
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.assessment_report', attempt_id=assignment.attempt_id) }}">View result</a>
+          {% elif assignment.attempt_id %}
+            <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.take_assessment', attempt_id=assignment.attempt_id) }}">Continue test</a>
+          {% else %}
+            <form method="post" action="{{ url_for('blcdp.start_assessment', assessment_id=assignment.assessment_id) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn btn-sm btn-primary" type="submit">Take test</button>
+            </form>
+          {% endif %}
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No tests have been assigned to this student account.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <details class="mb-3">
+  <summary class="h6 mb-3" style="cursor:pointer">All my tasks and past tests</summary>
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5">Recent assignments</h2>
+      {% for assignment in assignments[:8] %}
+        <div class="border-top pt-2 mt-2">
+          <a href="{{ url_for('blcdp.task_assignment', assignment_id=assignment.id) }}">{{ assignment.task.title }}</a>
+          <div class="text-muted">{{ assignment.status | replace('_', ' ') | title }}</div>
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No assigned development tasks yet.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-body">
+      <h2 class="h5">Recent diagnostic attempts</h2>
+      {% for attempt in attempts[:5] %}
+        <div class="border-top pt-2 mt-2">
+          <a href="{{ url_for('blcdp.assessment_report', attempt_id=attempt.id) }}">Diagnostic attempt {{ attempt.id }}</a>
+          <div class="text-muted">{{ attempt.status | replace('_', ' ') | title }}</div>
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No diagnostic attempts yet.</p>
+      {% endfor %}
+    </div>
+  </div>
+  </details>
+</div>
+{% endblock %}

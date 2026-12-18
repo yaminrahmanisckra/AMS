@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Competency Report{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Competency Profile</h1>
+  <p class="text-muted">
+    Attempt {{ attempt.id }} — provisional development profile
+    {% if can_assign_recommended_tasks %} · {{ diagnostic_assignment.student.full_name }}{% endif %}
+  </p>
+
+  {% if response_review %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">Student responses</h2>
+        <p class="small text-muted">Submitted answers for teacher review. Review them as evidence for feedback, not as an automated judgment.</p>
+        {% for entry in response_review %}
+          <section class="border-top py-3">
+            <h3 class="h6">Question {{ loop.index }}. {{ entry.item.prompt }}</h3>
+            {% if entry.response %}
+              {% if entry.item.item_type == 'multiple_choice' %}
+                <p class="mb-1"><strong>Selected answer:</strong> {{ entry.response.selected_option or 'No answer' }}{% if entry.selected_text %} — {{ entry.selected_text }}{% endif %}</p>
+              {% else %}
+                <div class="border rounded p-3 bg-light" style="white-space:pre-wrap">{{ entry.response.response_text or 'No written answer' }}</div>
+              {% endif %}
+              <div class="small text-muted mt-1">Saved: {{ entry.response.updated_at.strftime('%Y-%m-%d %H:%M UTC') if entry.response.updated_at else '—' }}</div>
+            {% else %}
+              <p class="text-muted mb-0">No response recorded.</p>
+            {% endif %}
+          </section>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
+  {% if profile %}
+    <div class="alert alert-secondary">{{ profile.measurement_notes }}</div>
+  {% endif %}
+
+  {% for domain_code, domain in profile_data.items() %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h5">{{ domain.domain_name }}</h2>
+        {% for subcompetency in domain.subcompetencies %}
+          <div class="border-top pt-2 mt-2">
+            <strong>{{ subcompetency.subcompetency_name }}</strong>
+            <div>
+              {{ subcompetency.level | replace('_', ' ') | title }}
+              {% if subcompetency.completion_ratio is not none %}
+                — {{ ((subcompetency.completion_ratio * 100) | round(0) | int) }}%
+                <div class="progress mt-2" role="progressbar" aria-label="{{ subcompetency.subcompetency_name }} progress" aria-valuenow="{{ ((subcompetency.completion_ratio * 100) | round(0) | int) }}" aria-valuemin="0" aria-valuemax="100">
+                  <div class="progress-bar bg-success" style="width: {{ [0, [100, subcompetency.completion_ratio * 100] | min] | max }}%"></div>
+                </div>
+              {% endif %}
+            </div>
+            {% if previous_attempt and subcompetency.observed_change is not none %}
+              <div class="small text-muted">
+                Compared with attempt {{ previous_attempt.id }}:
+                {{ '+' if subcompetency.observed_change >= 0 else '' }}{{ ((subcompetency.observed_change * 100) | round(0) | int) }} percentage points observed difference.
+                This is a comparison of provisional evidence, not a validated measure of learning gain.
+              </div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  {% else %}
+    <div class="alert alert-info">No scored competency evidence is available yet.</div>
+  {% endfor %}
+
+  {% if priorities %}
+    <div class="card">
+      <div class="card-body">
+        <h2 class="h5">Development priorities</h2>
+        <ul class="mb-0">
+          {% for priority in priorities %}
+            <li>{{ priority.subcompetency_name }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    </div>
+  {% endif %}
+
+  {% if can_assign_recommended_tasks and profile and profile.status != 'confirmed' %}
+    <div class="alert alert-warning mt-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <span>Written answers are not confirmed yet. Confirm the scores before drafting the plan.</span>
+      <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.review_diagnostic_scores', attempt_id=attempt.id) }}">Confirm scores</a>
+    </div>
+  {% elif can_assign_recommended_tasks and priorities %}
+    <form class="mt-3" method="post" action="{{ url_for('blcdp.teacher_create_development_plan', attempt_id=attempt.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-primary" type="submit">Generate AI task plan for teacher review</button>
+    </form>
+  {% elif can_assign_recommended_tasks %}
+    <div class="alert alert-info mt-3 mb-0">No development priorities were identified, so there are no recommended tasks to assign.</div>
+  {% elif attempt.student_user_id == current_user.id and profile and profile.status != 'confirmed' %}
+    <div class="alert alert-info mt-3 mb-0">Your written answers are being scored by AI and checked by your teacher. Your results above may change.</div>
+  {% elif attempt.student_user_id == current_user.id %}
+    <div class="alert alert-info mt-3 mb-0">Your teacher will prepare your development plan from these results. Follow your progress on <a href="{{ url_for('blcdp.student_dashboard') }}">My journey</a>.</div>
+  {% endif %}
+</div>
+{% endblock %}

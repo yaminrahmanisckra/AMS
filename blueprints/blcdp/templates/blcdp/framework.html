@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Competency Framework{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">BLCDP Competency Framework</h1>
+
+  {% if not framework_version %}
+    <div class="alert alert-info">
+      No published Phase A framework is available for this operational window.
+    </div>
+  {% else %}
+    <div class="card mb-4">
+      <div class="card-body">
+        <h2 class="h5">{{ framework_version.title }}</h2>
+        <div class="text-muted">Version {{ framework_version.version }}</div>
+        {% if framework_version.description %}
+          <p class="mt-2 mb-0">{{ framework_version.description }}</p>
+        {% endif %}
+      </div>
+    </div>
+
+    <section class="mb-4">
+      <h2 class="h5">Development stages</h2>
+      <div class="row g-3">
+        {% for stage in stages %}
+          <div class="col-md-6">
+            <div class="card h-100">
+              <div class="card-body">
+                <h3 class="h6">{{ stage.name }}</h3>
+                {% if stage.description %}<p class="mb-0">{{ stage.description }}</p>{% endif %}
+              </div>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section>
+      <h2 class="h5">MVP competency domains</h2>
+      {% for domain in domains %}
+        <div class="card mb-3">
+          <div class="card-body">
+            <h3 class="h6">
+              {{ domain.name }}
+              {% if domain.is_mvp %}<span class="badge text-bg-primary">MVP</span>{% endif %}
+            </h3>
+            {% if domain.description %}<p>{{ domain.description }}</p>{% endif %}
+            {% if domain.subcompetencies %}
+              <ul class="mb-0">
+                {% for subcompetency in domain.subcompetencies if subcompetency.is_active %}
+                  <li>
+                    <strong>{{ subcompetency.name }}</strong>
+                    {% if subcompetency.description %}: {{ subcompetency.description }}{% endif %}
+                  </li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+          </div>
+        </div>
+      {% endfor %}
+    </section>
+  {% endif %}
+</div>
+{% endblock %}

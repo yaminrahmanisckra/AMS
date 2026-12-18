@@ -42,7 +42,10 @@ from .models import (
     STATUS_PUBLISHED,
     MockTrialCase,
     MockTrialPetition,
+    add_manual_exhibit,
     add_manual_witness,
+    delete_case_exhibit,
+    EXHIBIT_KEYS,
     apply_cast,
     apply_generated_pack,
     delete_case_witness,
@@ -53,6 +56,10 @@ from .models import (
     public_quiz,
     resolve_cast,
     grade_discovery_quiz,
+    min_marks_for_percent,
+    quiz_earned_marks,
+    quiz_total_marks,
+    quiz_unlock_preview,
     session_is_mock_trial_enabled,
     team_for_side,
     locked_witness_unlocks,
@@ -288,6 +295,7 @@ ACTION_PANEL = {
     'save_quiz': 'quiz',
     'add_quiz_question': 'quiz',
     'generate_quiz': 'quiz',
+    'test_quiz': 'quiz',
     'save_petition': 'vakalat',
     'submit_petition': 'vakalat',
     'submit_quiz': 'quiz',
@@ -295,6 +303,8 @@ ACTION_PANEL = {
     'save_witness_paper': 'paper',
     'add_witness': 'witnesses',
     'delete_witness': 'witnesses',
+    'add_exhibit': 'exhibits',
+    'delete_exhibit': 'exhibits',
 }
 
 
@@ -324,6 +334,22 @@ def _student_case_url(case_id, panel=None, template=None):
     if key:
         query['template'] = key
     return url_for('mock_trial_simulator.student_case', case_id=case_id, **query)
+
+
+def _read_side_unlock_scores(item, prefix):
+    """Score each team needs to see a witness or exhibit. Blank falls back to unlock_min_score."""
+    for side in (SIDE_PROSECUTION, SIDE_DEFENCE):
+        key = f'{prefix}{side}_unlock_score'
+        if key not in request.form:
+            continue
+        raw = (request.form.get(key) or '').strip()
+        if not raw:
+            setattr(item, f'{side}_unlock_score', None)
+            continue
+        try:
+            setattr(item, f'{side}_unlock_score', max(0, min(100, int(raw))))
+        except (TypeError, ValueError):
+            pass
 
 
 def _apply_case_edits(case):
@@ -422,11 +448,22 @@ def _apply_case_edits(case):
                 )
             except (TypeError, ValueError):
                 pass
+        if witness.role in (WITNESS_IO, WITNESS_EXPERT):
+            witness.prosecution_unlock_score = None
+            witness.defence_unlock_score = None
+        else:
+            _read_side_unlock_scores(witness, prefix)
 
     for exhibit in case.exhibits:
         prefix = f'e{exhibit.id}_'
-        if not any(prefix + key in request.form for key in ('title', 'summary', 'body', 'unlock_min_score')):
+        if not any(prefix + key in request.form for key in (
+            'title', 'summary', 'body', 'unlock_min_score', 'produced_by',
+            'prosecution_unlock_score', 'defence_unlock_score',
+        )):
             continue
+        if request.form.get(prefix + 'produced_by') in (SIDE_PROSECUTION, SIDE_DEFENCE):
+            exhibit.produced_by = request.form.get(prefix + 'produced_by')
+        _read_side_unlock_scores(exhibit, prefix)
         if prefix + 'title' in request.form:
             title = (request.form.get(prefix + 'title') or exhibit.title).strip()
             if title:
@@ -483,6 +520,7 @@ def _read_quiz_form(case):
             'choices': choices,
             'answer': answer,
             'side': request.form.get(f'quiz_{qid}_side'),
+            'marks': request.form.get(f'quiz_{qid}_marks'),
         }, qid))
     pack['questions'] = questions
     return pack
@@ -695,6 +733,36 @@ def teacher_case(case_id):
             flash('That witness was not found.', 'warning')
         return redirect(_teacher_case_url(case.id))
 
+    if request.method == 'POST' and action == 'add_exhibit':
+        _apply_case_edits(case)
+        try:
+            add_manual_exhibit(
+                case,
+                request.form.get('new_exhibit_title'),
+                produced_by=(request.form.get('new_exhibit_produced_by') or '').strip(),
+                exhibit_key=request.form.get('new_exhibit_key'),
+                summary=request.form.get('new_exhibit_summary'),
+                body=request.form.get('new_exhibit_body'),
+            )
+            db.session.commit()
+            flash('Exhibit added. Set who sees it at what score, then save.', 'success')
+        except ValueError as exc:
+            db.session.rollback()
+            flash(str(exc), 'warning')
+        return redirect(_teacher_case_url(case.id, 'exhibits'))
+
+    if request.method == 'POST' and (
+        action == 'delete_exhibit' or (request.form.get('delete_exhibit_id') or '').strip()
+    ):
+        _apply_case_edits(case)
+        if delete_case_exhibit(case, request.form.get('delete_exhibit_id')):
+            db.session.commit()
+            flash('Exhibit removed.', 'success')
+        else:
+            db.session.rollback()
+            flash('That exhibit was not found.', 'warning')
+        return redirect(_teacher_case_url(case.id, 'exhibits'))
+
     if request.method == 'POST' and action == 'save':
         _apply_case_edits(case)
         db.session.commit()
@@ -864,6 +932,15 @@ def teacher_case(case_id):
         flash('Quiz saved.', 'success')
         return redirect(_teacher_case_url(case.id))
 
+    quiz_test = None
+    test_side = (request.values.get('test_side') or SIDE_PROSECUTION).strip()
+    if test_side not in (SIDE_PROSECUTION, SIDE_DEFENCE):
+        test_side = SIDE_PROSECUTION
+    if request.method == 'POST' and action == 'test_quiz':
+        quiz_test = _teacher_quiz_test(case, test_side)
+        if quiz_test is None:
+            flash('No complete questions for this side yet. Save the quiz first.', 'warning')
+
     sheet = case.factsheet()
     fir = case.fir()
     accused = case.accused_statement()
@@ -891,6 +968,7 @@ def teacher_case(case_id):
         course_label=_course_label(session_obj),
         case_types=CASE_TYPES,
         witness_roles=WITNESS_ROLES,
+        exhibit_keys=EXHIBIT_KEYS,
         sheet=sheet,
         fir=fir,
         accused=accused,
@@ -899,11 +977,60 @@ def teacher_case(case_id):
         defence_ids=defence_ids,
         petitions=petitions,
         quiz_pack=case.quiz_pack(),
+        quiz_test=quiz_test,
+        test_side=test_side,
+        test_questions={
+            SIDE_PROSECUTION: build_discovery_quiz(case, SIDE_PROSECUTION),
+            SIDE_DEFENCE: build_discovery_quiz(case, SIDE_DEFENCE),
+        },
         dashboard_url=url_for('mock_trial_simulator.teacher_course', session_id=session_obj.id),
         phase_labels=PHASE_LABELS,
         roster_label=_roster_label,
         panel=_requested_panel(TEACHER_PANELS),
     )
+
+
+def _teacher_quiz_test(case, side):
+    """Grade the teacher's own trial answers. Nothing is saved."""
+    questions = build_discovery_quiz(case, side)
+    if not questions:
+        return None
+    pack = case.quiz_pack() or {}
+    # Same default as the student submit path, so the trial matches a real attempt.
+    pass_score = int(pack.get('pass_score') or 60)
+    answers = {item['id']: request.form.get(f'tq_{item["id"]}') for item in questions}
+    score, passed, results, given = grade_discovery_quiz(questions, answers, pass_score)
+    total = quiz_total_marks(questions)
+    rows = []
+    for item in questions:
+        rows.append({
+            'id': item['id'],
+            'prompt': item['prompt'],
+            'choices': item['choices'],
+            'given': given.get(item['id']) or '',
+            'correct': bool(results.get(item['id'])),
+            'answer_label': item.get('answer_label') or '',
+            'marks': item.get('marks') or 1,
+        })
+    preview = quiz_unlock_preview(case, score, side)
+    return {
+        'side': side,
+        'score': score,
+        'passed': passed,
+        'pass_score': pass_score,
+        'pass_marks': min_marks_for_percent(pass_score, total),
+        'earned': quiz_earned_marks(questions, results),
+        'total': total,
+        'rows': rows,
+        'witnesses': [
+            dict(row, need_marks=min_marks_for_percent(row['need'], total))
+            for row in preview['witnesses']
+        ],
+        'exhibits': [
+            dict(row, need_marks=min_marks_for_percent(row['need'], total))
+            for row in preview['exhibits']
+        ],
+    }
 
 
 def _student_play_context(case, student_id, is_student):
@@ -934,9 +1061,9 @@ def _student_play_context(case, student_id, is_student):
             answers=petition.quiz_answers() if petition else {},
             results=petition.quiz_results() if petition else {},
         )
-        unlocked_exhibits = unlocked_exhibits_for_score(case, quiz_score)
-        unlocked_witnesses = unlocked_witnesses_for_score(case, quiz_score)
-    locked_unlocks = locked_witness_unlocks(case, quiz_score) if (
+        unlocked_exhibits = unlocked_exhibits_for_score(case, quiz_score, cast.get('side'))
+        unlocked_witnesses = unlocked_witnesses_for_score(case, quiz_score, cast.get('side'))
+    locked_unlocks = locked_witness_unlocks(case, quiz_score, cast.get('side')) if (
         cast.get('kind') == 'counsel' and phase >= PHASE_QUIZ
     ) else []
     quiz_attempted = bool(petition and petition.quiz_attempted())
@@ -953,6 +1080,10 @@ def _student_play_context(case, student_id, is_student):
         'quiz': quiz,
         'quiz_passed': quiz_passed,
         'quiz_score': quiz_score,
+        'quiz_total_marks': quiz_total_marks(quiz),
+        'quiz_earned_marks': quiz_earned_marks(
+            quiz, {row['id']: row['marked_correct'] for row in quiz},
+        ),
         'quiz_pass_score': pass_score,
         'quiz_allow_retake': quiz_allow_retake,
         'quiz_attempted': quiz_attempted,
@@ -1051,14 +1182,17 @@ def student_case(case_id):
                             'quiz_results': result_map,
                         })
                         db.session.commit()
+                        marks_note = (
+                            f'{quiz_earned_marks(questions, result_map)}/{quiz_total_marks(questions)} marks'
+                        )
                         if passed:
                             flash(
-                                f'Quiz passed ({score}%). Exhibits and witness names / player IDs unlock at the scores your teacher set.',
+                                f'Quiz passed ({marks_note}, {score}%). Exhibits and witness names / player IDs unlock at the scores your teacher set.',
                                 'success',
                             )
                         else:
                             flash(
-                                f'Score {score}%. You need {pass_score}% to pass. Witness names unlock at the score your teacher set.',
+                                f'Score {marks_note} ({score}%). You need {pass_score}% to pass. Witness names unlock at the score your teacher set.',
                                 'warning',
                             )
             elif cast.get('kind') == 'witness' and action == 'save_witness_notes':
@@ -1173,7 +1307,9 @@ def _viewer_exhibits(case, viewer):
         return []
     if int(case.current_phase or 1) < PHASE_QUIZ:
         return []
-    return unlocked_exhibits_for_score(case, _viewer_quiz_score(case, viewer))
+    return unlocked_exhibits_for_score(
+        case, _viewer_quiz_score(case, viewer), (viewer.get('cast') or {}).get('side'),
+    )
 
 
 def _viewer_witnesses(case, viewer):
@@ -1183,7 +1319,9 @@ def _viewer_witnesses(case, viewer):
         return []
     if int(case.current_phase or 1) < PHASE_QUIZ:
         return []
-    return unlocked_witnesses_for_score(case, _viewer_quiz_score(case, viewer))
+    return unlocked_witnesses_for_score(
+        case, _viewer_quiz_score(case, viewer), (viewer.get('cast') or {}).get('side'),
+    )
 
 
 def _can_see_side_brief(viewer, side):

@@ -1,0 +1,26 @@
+<style>
+  .lcdp-page { --lcdp-ink:#183153; --lcdp-accent:#187c72; --lcdp-wash:#f2f7f7; max-width:1180px; padding-bottom:2rem; color:#23354d; }
+  .lcdp-page h1,.lcdp-page h2 { color:var(--lcdp-ink); }
+  .lcdp-page .card,.lcdp-page .list-group-item { border:1px solid #e3ebee; border-radius:14px; box-shadow:0 5px 18px rgba(28,55,80,.045); }
+  .lcdp-page .card { margin-bottom:1rem; }
+  .lcdp-page .btn-primary { background:#187c72; border-color:#187c72; }
+  .lcdp-page .btn-primary:hover { background:#12675f; border-color:#12675f; }
+  .lcdp-hero { padding:1.5rem clamp(1rem,3vw,2rem); border-radius:18px; color:#fff; background:linear-gradient(115deg,#183153,#187c72); box-shadow:0 12px 30px rgba(24,49,83,.14); }
+  .lcdp-hero h1,.lcdp-hero p { color:#fff; }
+  .lcdp-stat { height:100%; padding:1.1rem; border-radius:14px; background:var(--lcdp-wash); border:1px solid #e2eded; }
+  .lcdp-stat .fs-3 { color:var(--lcdp-accent); font-weight:700; }
+  .lcdp-dashboard .lcdp-hero { min-height:190px; }
+  .lcdp-dashboard .lcdp-hero-actions { display:grid!important; grid-template-columns:repeat(3,minmax(150px,1fr)); gap:.65rem!important; }
+  .lcdp-dashboard .lcdp-hero-actions .btn { min-height:48px; display:inline-flex; align-items:center; justify-content:center; gap:.55rem; padding:.7rem 1rem; font-weight:600; }
+  .lcdp-dashboard .lcdp-hero-actions .btn-light { color:#183153; }
+  .lcdp-dashboard .lcdp-section-title { display:flex; align-items:center; gap:.65rem; }
+  .lcdp-dashboard .lcdp-section-icon { width:36px; height:36px; border-radius:11px; display:inline-grid; place-items:center; background:#eaf4f3; color:#187c72; font-size:.95rem; flex:0 0 auto; }
+  .lcdp-dashboard .lcdp-row { padding:.8rem 0!important; border-color:#edf1f3!important; }
+  .lcdp-dashboard .lcdp-stat { box-shadow:0 5px 18px rgba(28,55,80,.045); }
+  .lcdp-dashboard .lcdp-stat-label { color:#62748a; font-size:.85rem; font-weight:600; }
+  .lcdp-dashboard .lcdp-stat .fs-3 { margin-top:.2rem; }
+  .lcdp-dashboard .lcdp-status-list { display:flex; flex-wrap:wrap; gap:.6rem; }
+  .lcdp-dashboard .lcdp-status-item { background:#f2f7f7; color:#29425c; border-radius:999px; padding:.5rem .8rem; font-size:.9rem; }
+  @media(max-width:576px) { .lcdp-page { margin-top:1rem!important; padding-inline:.8rem; } .lcdp-page .btn { min-height:42px; } .lcdp-hero { padding:1.2rem; } }
+  @media(max-width:767px) { .lcdp-dashboard .lcdp-hero-actions { grid-template-columns:1fr; width:100%; } .lcdp-dashboard .lcdp-hero-actions .btn { width:100%; } }
+</style>

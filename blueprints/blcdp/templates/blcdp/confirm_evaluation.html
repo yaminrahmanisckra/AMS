@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Queue AI evaluation?</h1>
+  <p>After confirmation, a background worker sends the student's submitted work to the configured AI provider for feedback against the approved rubric. The result remains provisional until a teacher reviews it.</p>
+  <form method="post" action="{{ url_for('blcdp.process_ai_evaluation', job_id=job.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn btn-primary" type="submit">Confirm and queue</button>
+    <a class="btn btn-outline-secondary" href="{{ url_for('blcdp.teacher_task_queue') }}">Cancel</a>
+  </form>
+</div>
+{% endblock %}

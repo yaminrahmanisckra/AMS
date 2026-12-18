@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Validation and Expansion{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Validation and Expansion Readiness</h1>
+
+  <div class="row g-3 mb-4">
+    <div class="col-md-6">
+      <div class="card"><div class="card-body">
+        <h2 class="h6">Open fairness/validation events</h2>
+        <div class="fs-3">{{ open_events }}</div>
+      </div></div>
+    </div>
+    <div class="col-md-6">
+      <div class="card"><div class="card-body">
+        <h2 class="h6">AI disagreement/low-confidence events</h2>
+        <div class="fs-3">{{ disagreement_count }}</div>
+      </div></div>
+    </div>
+  </div>
+
+  <form method="post" action="{{ url_for('blcdp.create_validation_study') }}" class="card mb-4">
+    <div class="card-body">
+      <h2 class="h5">Create validation study</h2>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="row g-2">
+        <div class="col-md-3">
+          <input class="form-control" name="code" placeholder="Study code" required>
+        </div>
+        <div class="col-md-4">
+          <input class="form-control" name="title" placeholder="Study title" required>
+        </div>
+        <div class="col-md-3">
+          <select class="form-select" name="study_type" required>
+            <option value="">Study type</option>
+            <option value="psychometric">Psychometric</option>
+            <option value="usability">Usability</option>
+            <option value="fairness">Fairness</option>
+            <option value="ai_scoring">AI scoring</option>
+            <option value="learning_effectiveness">Learning effectiveness</option>
+            <option value="language_accessibility">Language and accessibility</option>
+            <option value="inter_rater">Inter-rater agreement</option>
+          </select>
+        </div>
+        <div class="col-md-2">
+          <button class="btn btn-primary" type="submit">Create</button>
+        </div>
+      </div>
+    </div>
+  </form>
+
+  <form method="post" action="{{ url_for('blcdp.create_fairness_event') }}" class="card mb-4">
+    <div class="card-body">
+      <h2 class="h5">Record validation concern</h2>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="row g-2">
+        <div class="col-md-3">
+          <select class="form-select" name="event_type" required>
+            <option value="">Event type</option>
+            <option value="ai_teacher_disagreement">AI–teacher disagreement</option>
+            <option value="low_confidence_evaluation">Low-confidence evaluation</option>
+            <option value="accessibility_issue">Accessibility issue</option>
+            <option value="language_or_fairness_concern">Language/fairness concern</option>
+            <option value="score_pattern_anomaly">Score pattern anomaly</option>
+          </select>
+        </div>
+        <div class="col-md-2">
+          <select class="form-select" name="severity">
+            <option value="review">Review</option>
+            <option value="high">High</option>
+          </select>
+        </div>
+        <div class="col-md-5">
+          <input class="form-control" name="details" placeholder="Aggregate or non-identifying summary">
+        </div>
+        <div class="col-md-2">
+          <button class="btn btn-outline-danger" type="submit">Record</button>
+        </div>
+      </div>
+    </div>
+  </form>
+
+  <div class="card mb-4">
+    <div class="card-body">
+      <h2 class="h5">Fairness and validation issues</h2>
+      {% for event in fairness_events %}
+        <div class="border-top pt-2 mt-2">
+          <strong>{{ event.event_type | replace('_', ' ') | title }}</strong>
+          <span class="badge text-bg-secondary">{{ event.severity | title }}</span>
+          <span class="text-muted">— {{ event.disposition | replace('_', ' ') | title }}</span>
+          {% if event.details_summary %}<p class="small mb-1">{{ event.details_summary }}</p>{% endif %}
+          {% if can_manage_validation and event.disposition == 'open' %}
+            <form method="post" action="{{ url_for('blcdp.resolve_fairness_event', event_id=event.id) }}" class="mt-2">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <label class="form-label small" for="resolution_{{ event.id }}">Review outcome and rationale</label>
+              <textarea class="form-control mb-2" id="resolution_{{ event.id }}" name="resolution" minlength="20" maxlength="3000" rows="2" required></textarea>
+              <button class="btn btn-sm btn-success" type="submit" name="decision" value="resolved">Resolve</button>
+              <button class="btn btn-sm btn-outline-secondary" type="submit" name="decision" value="dismissed">Dismiss</button>
+            </form>
+          {% endif %}
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No fairness or validation events recorded.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card mb-4">
+    <div class="card-body">
+      <h2 class="h5">Validation studies</h2>
+      {% for study in studies %}
+        <div class="border-top pt-2 mt-2">
+          <strong>{{ study.title }}</strong>
+          <span class="text-muted">— {{ study.study_type | replace('_', ' ') | title }}, {{ study.status | title }}</span>
+          {% if can_manage_validation and study.status != 'completed' %}
+            <form method="post" action="{{ url_for('blcdp.complete_validation_study', study_id=study.id) }}" class="mt-2">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <label class="form-label small" for="study_summary_{{ study.id }}">Methods and results summary</label>
+              <textarea class="form-control mb-2" id="study_summary_{{ study.id }}" name="summary" minlength="50" maxlength="5000" rows="2" required></textarea>
+              <button class="btn btn-sm btn-outline-primary" type="submit">Record results and complete study</button>
+            </form>
+          {% endif %}
+        </div>
+      {% else %}
+        <p class="text-muted mb-0">No validation studies have been created.</p>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-body">
+      <h2 class="h5">Expansion targets</h2>
+      {% for target in expansion_targets %}
+        {% set gate = expansion_gates.get(target) %}
+        <div class="border-top py-2">
+          <label class="form-label fw-semibold" for="evidence_{{ target }}">{{ target | replace('_', ' ') | title }}</label>
+          <div class="small text-muted mb-2">Gate status: {{ gate.gate_status | replace('_', ' ') | title if gate else 'Blocked' }}</div>
+          {% if gate %}
+            {% set evidence = expansion_gate_evidence.get(gate.id, {}) %}
+            {% if evidence.get('summary') %}<p class="small">{{ evidence.get('summary') }}</p>{% endif %}
+            {% if evidence.get('review') %}
+              <p class="small text-muted">Review: {{ evidence.get('review').get('decision') | title }} — {{ evidence.get('review').get('note') }}</p>
+            {% endif %}
+          {% endif %}
+          {% if can_manage_validation %}
+            <form method="post" action="{{ url_for('blcdp.submit_expansion_evidence', target=target) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <textarea class="form-control mb-2" id="evidence_{{ target }}" name="evidence" minlength="50" maxlength="5000" rows="2" required placeholder="Summarize the validation evidence, study, results, and source."></textarea>
+              <button class="btn btn-sm btn-outline-primary" type="submit">Submit evidence for review</button>
+            </form>
+            {% if gate and gate.gate_status == 'pending_review' %}
+              <form method="post" action="{{ url_for('blcdp.review_expansion_evidence', target=target) }}" class="mt-2">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label class="form-label small" for="review_note_{{ target }}">Independent review rationale</label>
+                <textarea class="form-control mb-2" id="review_note_{{ target }}" name="review_note" minlength="20" maxlength="3000" rows="2" required></textarea>
+                <button class="btn btn-sm btn-success" type="submit" name="decision" value="approve">Approve evidence</button>
+                <button class="btn btn-sm btn-outline-danger" type="submit" name="decision" value="reject">Reject evidence</button>
+              </form>
+            {% endif %}
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+{% endblock %}

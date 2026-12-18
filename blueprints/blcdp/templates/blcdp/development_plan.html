@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}LCDP Development Plan{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Development Plan</h1>
+  <p>
+    Status:
+    <strong>{{ plan.status | replace('_', ' ') | title }}</strong>
+  </p>
+  {% if overview %}
+    <div class="card mb-3"><div class="card-body">
+      <h2 class="h6"><i class="fas fa-compass me-1" aria-hidden="true"></i>Your path</h2>
+      <p class="mb-0" style="white-space:pre-line">{{ overview }}</p>
+    </div></div>
+  {% endif %}
+  {% if progress %}
+    <div class="card mb-3"><div class="card-body">
+      <h2 class="h6">Progress by area</h2>
+      <ul class="list-unstyled mb-0">
+        {% for row in progress %}
+          <li class="d-flex justify-content-between border-bottom py-2">
+            <span>{{ row.name }}</span>
+            <span>{{ row.done }}/{{ row.total }} tasks
+              {% if row.met %}<span class="badge bg-success ms-1">Mastered</span>
+              {% elif row.needs_teacher %}<span class="badge bg-warning text-dark ms-1">Teacher follow-up</span>{% endif %}
+            </span>
+          </li>
+        {% endfor %}
+      </ul>
+    </div></div>
+  {% endif %}
+  {% if plan.status != 'approved' and can_approve_plan %}
+    <div class="alert alert-info">Review every personalized task and its rationale before approving. Draft tasks stay private to this student until approval.</div>
+    <details class="card mb-3"><summary class="card-header fw-semibold" style="cursor:pointer">Edit plan and deadlines</summary>
+      <form method="post" action="{{ url_for('blcdp.edit_development_plan', plan_id=plan.id) }}" class="card-body">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="mb-3"><label class="form-label" for="plan_overview">Note to the student (plan overview)</label><textarea class="form-control" id="plan_overview" name="overview" rows="4" maxlength="3000">{{ overview }}</textarea></div>
+        {% for entry in plan.entries %}{% set task = entry.task %}{% set key = 'entry_' ~ entry.id ~ '_' %}
+          <fieldset class="border rounded-3 p-3 mb-3"><legend class="float-none w-auto px-2 h6">Task {{ loop.index }} · {{ task.subcompetency.name if task.subcompetency else '' }}</legend>
+            <div class="form-check mb-2"><input class="form-check-input" type="checkbox" value="1" id="{{ key }}remove" name="{{ key }}remove"><label class="form-check-label" for="{{ key }}remove">Remove this task from the plan</label></div>
+            <div class="row g-3">
+              <div class="col-md-8"><label class="form-label" for="{{ key }}title">Title</label><input class="form-control" id="{{ key }}title" name="{{ key }}title" maxlength="200" value="{{ task.title }}" required></div>
+              <div class="col-md-2"><label class="form-label" for="{{ key }}sequence">Order</label><input class="form-control" type="number" min="1" id="{{ key }}sequence" name="{{ key }}sequence" value="{{ entry.sequence }}" required></div>
+              <div class="col-md-2"><label class="form-label" for="{{ key }}due_at">Deadline</label><input class="form-control" type="date" id="{{ key }}due_at" name="{{ key }}due_at" value="{{ entry.due_at.strftime('%Y-%m-%d') if entry.due_at else '' }}"></div>
+              <div class="col-12"><label class="form-label" for="{{ key }}instructions">Instructions</label><textarea class="form-control" id="{{ key }}instructions" name="{{ key }}instructions" rows="3" maxlength="20000" required>{{ task.instructions }}</textarea></div>
+              <div class="col-md-6"><label class="form-label" for="{{ key }}objective">Learning objective</label><textarea class="form-control" id="{{ key }}objective" name="{{ key }}objective" rows="2" maxlength="5000">{{ task.learning_objective or '' }}</textarea></div>
+              <div class="col-md-3"><label class="form-label" for="{{ key }}difficulty">Difficulty</label><select class="form-select" id="{{ key }}difficulty" name="{{ key }}difficulty">{% for val in ['foundation','developing','advanced'] %}<option value="{{ val }}" {{ 'selected' if task.difficulty == val }}>{{ val|title }}</option>{% endfor %}</select></div>
+              <div class="col-md-3"><label class="form-label" for="{{ key }}minutes">Estimated minutes</label><input class="form-control" type="number" min="5" max="240" id="{{ key }}minutes" name="{{ key }}minutes" value="{{ task.estimated_minutes }}" required></div>
+              <div class="col-md-6"><label class="form-label" for="{{ key }}completion_rule">Completion rule</label><input class="form-control" id="{{ key }}completion_rule" name="{{ key }}completion_rule" value="{{ task.completion_rule or '' }}"></div>
+              <div class="col-md-6"><label class="form-label" for="{{ key }}progression_rule">Next-step rule</label><input class="form-control" id="{{ key }}progression_rule" name="{{ key }}progression_rule" value="{{ task.progression_rule or '' }}"></div>
+              <div class="col-12"><label class="form-label" for="{{ key }}resources">Reading/resources (one per line: title | https://link)</label><textarea class="form-control" id="{{ key }}resources" name="{{ key }}resources" rows="3" placeholder="Legal Information Institute | https://www.law.cornell.edu/">{% for resource in task_resources.get(entry.id, []) %}{{ resource.title }} | {{ resource.url }}{{ '\n' if not loop.last }}{% endfor %}</textarea><div class="form-text">Verify every resource link before approving the plan.</div></div>
+            </div>
+          </fieldset>
+        {% endfor %}
+        <button class="btn btn-primary" type="submit">Save plan changes</button>
+      </form>
+    </details>
+  {% endif %}
+
+  {% for entry in plan.entries %}
+    {% set task = entry.task %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h6">{{ entry.sequence }}. {{ task.title }}
+          {% if plan.status == 'approved' %}
+            {% if entry.status == 'locked' %}<span class="badge bg-secondary ms-1">Opens after the previous task</span>
+            {% elif entry.status == 'skipped' %}<span class="badge bg-light text-dark ms-1">Not needed — skill mastered</span>
+            {% elif entry.status == 'completed' %}<span class="badge bg-success ms-1">{{ 'Mastered' if entry.mastery_status == 'mastered' else 'Done' }}</span>
+            {% else %}<span class="badge bg-primary ms-1">Open</span>{% endif %}
+          {% endif %}
+        </h2>
+        <div class="small text-muted mb-1">{{ task.subcompetency.name if task.subcompetency else '' }} · {{ task.difficulty|title }}</div>
+        {% set del = entry_delete.get(entry.id) %}
+        {% if del and del.allowed and entry.status != 'skipped' %}
+          <form method="post" action="{{ url_for('blcdp.delete_plan_entry', plan_id=plan.id, entry_id=entry.id) }}" class="mb-2" onsubmit="return confirm('Delete this task permanently?{% if del.submissions %} The student’s submitted work for it will be deleted too.{% endif %} This cannot be undone.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-sm btn-outline-danger" type="submit"><i class="fas fa-trash-alt me-1" aria-hidden="true"></i>Delete task</button>
+          </form>
+        {% endif %}
+        {% if task.student_user_id %}
+          <div class="small text-muted mb-2">
+            AI-generated for this student
+            {% if task.ai_provider %} · {{ task.ai_provider }}{% endif %}
+            {% if task.ai_model_name %} / {{ task.ai_model_name }}{% endif %}
+          </div>
+        {% endif %}
+        <p>{{ task.instructions }}</p>
+        {% set resources = task_resources.get(entry.id, []) %}
+        {% if resources %}<h3 class="h6 mt-3">Reading & resources</h3><ul>{% for resource in resources %}<li>{% if resource.url %}<a href="{{ resource.url }}" target="_blank" rel="noopener noreferrer">{{ resource.title }}</a>{% else %}{{ resource.title }}{% if resource.search_query %} — Search: {{ resource.search_query }}{% endif %}{% endif %}</li>{% endfor %}</ul>{% endif %}
+        <dl class="row mb-0">
+          <dt class="col-sm-3">Estimated workload</dt>
+          <dd class="col-sm-9">{{ task.estimated_minutes }} minutes</dd>
+          <dt class="col-sm-3">Submission type</dt>
+          <dd class="col-sm-9">{{ task.submission_type }}</dd>
+          {% if entry.due_at %}
+            <dt class="col-sm-3">Suggested deadline</dt>
+            <dd class="col-sm-9">{{ entry.due_at.strftime('%Y-%m-%d') }}</dd>
+          {% endif %}
+        </dl>
+      </div>
+    </div>
+  {% else %}
+    <div class="alert alert-info">No tasks are included in this plan yet.</div>
+  {% endfor %}
+
+  {% if rationale %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h6">Evidence rationale</h2>
+        <ul class="mb-0">
+          {% for item in rationale %}
+            <li>{{ item.subcompetency_code }}{% if item.step %} (task {{ item.step }}){% endif %} — {{ item.reason }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    </div>
+  {% endif %}
+
+  <div class="d-flex flex-wrap gap-2">
+  {% if plan.status != 'approved' and can_approve_plan %}
+    <form method="post" action="{{ url_for('blcdp.approve_development_plan', plan_id=plan.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-success" type="submit">Approve plan</button>
+    </form>
+  {% endif %}
+  {% if can_delete_plan %}
+    <form method="post" action="{{ url_for('blcdp.delete_development_plan', plan_id=plan.id) }}" onsubmit="return confirm('Delete this plan permanently? Its {{ plan_impact.tasks }} task(s){% if plan_impact.submissions %} and {{ plan_impact.submissions }} submitted piece(s) of student work{% endif %} will be deleted. This cannot be undone.')">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-outline-danger" type="submit"><i class="fas fa-trash-alt me-1" aria-hidden="true"></i>Delete plan</button>
+    </form>
+  {% endif %}
+  </div>
+</div>
+{% endblock %}

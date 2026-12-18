@@ -1,0 +1,6 @@
+{# Back button for every LCDP page. A page may set back_url / back_label first. #}
+<nav class="mb-3" aria-label="Back">
+  <a class="btn btn-sm btn-outline-secondary" href="{{ back_url or lcdp_back.url }}">
+    <i class="fas fa-arrow-left me-1" aria-hidden="true"></i>{{ back_label or lcdp_back.label }}
+  </a>
+</nav>

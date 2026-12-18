@@ -68,6 +68,12 @@ STUDENT_DASHBOARD_CARDS = (
         'description': 'Write individual and group assignments inside AMS.',
         'sort_order': 10,
     },
+    {
+        'card_key': 'blcdp',
+        'label': 'BLCDP',
+        'description': 'Take competency diagnostics and follow your development plan.',
+        'sort_order': 11,
+    },
 )
 
 
@@ -341,6 +347,12 @@ TEACHER_DASHBOARD_CARDS = (
         'label': 'Mock Trial Simulator',
         'description': 'Build mock-trial games and run a virtual courtroom that simulates real court.',
         'sort_order': 2,
+    },
+    {
+        'card_key': 'blcdp',
+        'label': 'BLCDP',
+        'description': 'Review student development plans, assignments, and competency progress.',
+        'sort_order': 3,
     },
 )
 
