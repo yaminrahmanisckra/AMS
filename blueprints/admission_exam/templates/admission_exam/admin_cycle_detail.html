@@ -2,7 +2,7 @@
 {% block title %}{{ cycle.name }} – Manage{% endblock %}
 {% block mobile_title %}Cycle{% endblock %}
 {% block extra_css %}
-<link href="{{ url_for('static', filename='css/admission_admin.css') }}?v=adm-m3" rel="stylesheet">
+<link href="{{ url_for('static', filename='css/admission_admin.css') }}?v=adm-m4" rel="stylesheet">
 <link href="{{ url_for('static', filename='css/admission_image_crop.css') }}?v=3" rel="stylesheet">
 {% endblock %}
 {% block content %}
@@ -28,7 +28,7 @@
                 <i class="fas fa-bell me-1"></i>Notices
             </a>
             <a href="{{ url_for('admission_exam.candidates_list', cycle_id=cycle.id) }}" class="btn btn-primary btn-sm">
-                <i class="fas fa-users me-1"></i>Candidates ({{ counts.total }})
+                <i class="fas fa-users me-1"></i>Candidates (<span data-count="total">{{ counts.total }}</span>)
             </a>
         </div>
     </div>
@@ -43,15 +43,20 @@
         <a href="#settings-committee"><i class="fas fa-cog"></i> Settings</a>
         <a href="{{ url_for('admission_exam.cycle_notices', cycle_id=cycle.id) }}"><i class="fas fa-bell"></i> Notices</a>
         <a href="{{ url_for('admission_exam.candidates_list', cycle_id=cycle.id) }}"><i class="fas fa-users"></i> Candidates</a>
+        {% if can_see_coding %}
+        <a href="{{ url_for('admission_exam.coding_dashboard', cycle_id=cycle.id) }}"><i class="fas fa-qrcode"></i> Coded Scripts</a>
+        {% endif %}
     </nav>
 
-    <div class="adm-stat-row">
-        <div class="adm-stat-tile"><div class="n">{{ counts.total }}</div><div class="l">Applicants</div></div>
-        <div class="adm-stat-tile"><div class="n text-warning">{{ counts.payment_pending }}</div><div class="l">Payment Pending</div></div>
-        <div class="adm-stat-tile"><div class="n text-success">{{ counts.payment_verified }}</div><div class="l">Payment Verified</div></div>
-        <div class="adm-stat-tile"><div class="n text-info">{{ counts.eligible }}</div><div class="l">Eligible</div></div>
-        <div class="adm-stat-tile"><div class="n text-primary">{{ counts.selected }}</div><div class="l">Selected</div></div>
-        <div class="adm-stat-tile"><div class="n">{{ counts.rolls_assigned }}</div><div class="l">Rolls Assigned</div></div>
+    <div class="adm-stat-row" id="admStatRow" data-url="{{ url_for('admission_exam.cycle_counts_json', cycle_id=cycle.id) }}">
+        <div class="adm-stat-tile"><div class="n" data-count="total">{{ counts.total }}</div><div class="l">Applicants</div></div>
+        <div class="adm-stat-tile"><div class="n text-warning" data-count="payment_pending">{{ counts.payment_pending }}</div><div class="l">Payment Pending</div></div>
+        <div class="adm-stat-tile"><div class="n text-success" data-count="payment_verified">{{ counts.payment_verified }}</div><div class="l">Payment Verified</div></div>
+        <div class="adm-stat-tile"><div class="n text-info" data-count="eligible">{{ counts.eligible }}</div><div class="l">Eligible</div></div>
+        <div class="adm-stat-tile"><div class="n" data-count="rolls_assigned">{{ counts.rolls_assigned }}</div><div class="l">Rolls Assigned</div></div>
+        <div class="adm-stat-tile"><div class="n text-warning" data-count="viva">{{ counts.viva }}</div><div class="l">Viva</div></div>
+        <div class="adm-stat-tile"><div class="n text-secondary" data-count="waiting">{{ counts.waiting }}</div><div class="l">Waiting</div></div>
+        <div class="adm-stat-tile"><div class="n text-primary" data-count="selected">{{ counts.selected }}</div><div class="l">Selected</div></div>
     </div>
 
     <!-- Public link + status -->
@@ -203,6 +208,10 @@
                        class="btn btn-sm btn-outline-success" title="Excel">Excel</a>
                     <a href="{{ url_for('admission_exam.export_waiting_list_docx', cycle_id=cycle.id, list_id=wl.id) }}"
                        class="btn btn-sm btn-outline-dark" title="Word">DOC</a>
+                    {% if wl.kind_key == 'viva' %}
+                    <a href="{{ url_for('admission_exam.export_attendance_pdf', cycle_id=cycle.id, exam='viva') }}"
+                       class="btn btn-sm btn-outline-primary"><i class="fas fa-clipboard-check me-1"></i>Viva Attendance Sheet</a>
+                    {% endif %}
                     <form method="POST" action="{{ url_for('admission_exam.waiting_list_publish', cycle_id=cycle.id, list_id=wl.id) }}" class="d-inline">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         {% if wl.is_list_published %}
@@ -277,6 +286,10 @@
                             <a href="{{ url_for('admission_exam.export_result_list_pdf', cycle_id=cycle.id, kind='eligible') }}"
                                class="btn btn-sm btn-outline-primary">
                                 <i class="fas fa-file-pdf me-1"></i>Download PDF
+                            </a>
+                            <a href="{{ url_for('admission_exam.export_attendance_pdf', cycle_id=cycle.id, exam='written') }}"
+                               class="btn btn-sm btn-outline-primary">
+                                <i class="fas fa-clipboard-check me-1"></i>Written Exam Attendance Sheet
                             </a>
                             <form method="POST" action="{{ url_for('admission_exam.publish_result_list', cycle_id=cycle.id, kind='eligible') }}" class="d-inline">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -458,12 +471,21 @@
                 <a href="{{ url_for('admission_exam.export_candidates', cycle_id=cycle.id) }}" class="btn btn-outline-secondary btn-sm">
                     <i class="fas fa-file-excel me-1"></i>Export Excel
                 </a>
+                {% if counts.seat_labels %}
+                <a href="{{ url_for('admission_exam.export_seat_labels_pdf', cycle_id=cycle.id) }}" class="btn btn-outline-primary btn-sm">
+                    <i class="fas fa-cut me-1"></i>Seat Labels PDF ({{ counts.seat_labels }})
+                </a>
+                {% endif %}
             </div>
             <p class="small text-muted mb-3">
                 Rolls: <code>{{ cycle.roll_start_display }}</code> onwards, in Application ID order.
                 Assign works for <strong>verified payment</strong> candidates who do not yet have a roll
                 (rejected applications are skipped). Unassign clears all rolls in this cycle.
                 Candidates can download admit cards only after publishing.
+                Seat labels (roll, photo, name) print 10 per A4 page for eligible candidates; cut along the dashed lines.
+                {% if counts.eligible > counts.seat_labels %}
+                <span class="text-danger">{{ counts.eligible - counts.seat_labels }} eligible candidate(s) have no roll yet and are left out of the seat labels.</span>
+                {% endif %}
             </p>
             <hr>
             <div class="row g-3 align-items-start">
@@ -750,6 +772,24 @@
                             <div>
                                 <div class="fw-semibold">{{ m.user.full_name if m.user else 'Unknown user' }}</div>
                                 <span class="badge bg-light text-dark border">{{ m.position|capitalize }}</span>
+                                {% if not can_set_coding_duty %}{% for d in m.coding_duties %}<span class="badge bg-info-subtle text-dark border"><i class="fas fa-qrcode me-1"></i>{{ d|capitalize }}</span> {% endfor %}{% endif %}
+                                {% if can_set_coding_duty and m.position != 'chairman' %}
+                                <form method="POST" action="{{ url_for('admission_exam.coding_set_duty', cycle_id=cycle.id, member_id=m.id) }}"
+                                      class="d-flex flex-wrap gap-3 mt-1 align-items-center small">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <input type="hidden" name="back" value="cycle">
+                                    <i class="fas fa-qrcode text-muted" title="Coded answer-script duties"></i>
+                                    {% for d in ('invigilator', 'examiner') %}
+                                    <label class="form-check mb-0">
+                                        <input type="checkbox" class="form-check-input" name="coding_duty" value="{{ d }}"
+                                               {% if m.has_coding_duty(d) %}checked{% endif %} onchange="this.form.submit()">
+                                        <span class="form-check-label">{{ d|capitalize }}</span>
+                                    </label>
+                                    {% endfor %}
+                                </form>
+                                {% elif m.position == 'chairman' %}
+                                <div class="small text-muted mt-1"><i class="fas fa-qrcode me-1"></i>Chairman: all coding tasks</div>
+                                {% endif %}
                             </div>
                             {% if can_edit_committee %}
                             <form method="POST" action="{{ url_for('admission_exam.committee_remove', cycle_id=cycle.id, member_id=m.id) }}"
@@ -765,7 +805,7 @@
                     <form method="POST" action="{{ url_for('admission_exam.committee_add', cycle_id=cycle.id) }}">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <div class="row g-2">
-                            <div class="col-7">
+                            <div class="col-12 col-md-5">
                                 <select class="form-select form-select-sm" name="user_id" required>
                                     <option value="">Select teacher / head / officer…</option>
                                     {% for u in users %}
@@ -775,12 +815,16 @@
                                     {% endfor %}
                                 </select>
                             </div>
-                            <div class="col-3">
+                            <div class="col-5 col-md-3">
                                 <select class="form-select form-select-sm" name="position">
                                     <option value="member">Member</option>
                                     <option value="chairman">Chairman</option>
                                     <option value="officer">Officer</option>
                                 </select>
+                            </div>
+                            <div class="col-5 col-md-2 small d-flex flex-column justify-content-center" title="Coded answer-script duties">
+                                <label class="form-check mb-0"><input type="checkbox" class="form-check-input" name="coding_duty" value="invigilator"> Invigilator</label>
+                                <label class="form-check mb-0"><input type="checkbox" class="form-check-input" name="coding_duty" value="examiner"> Examiner</label>
                             </div>
                             <div class="col-2">
                                 <button type="submit" class="btn btn-sm btn-primary w-100"><i class="fas fa-plus"></i></button>
@@ -788,7 +832,8 @@
                         </div>
                     </form>
                     {% else %}
-                    <p class="small text-muted mb-0">Only administrators, heads, deans, and officers can change the committee.</p>
+                    <p class="small text-muted mb-0">Only administrators, heads, deans, and officers can add or remove members.
+                        {% if can_set_coding_duty %}As chairman you can set each member's coding duty above.{% endif %}</p>
                     {% endif %}
                 </div>
                 </div>
@@ -799,6 +844,30 @@
 {% endblock %}
 
 {% block scripts %}
+<script>
+// Dashboard tiles refresh by themselves: every 20 s while the tab is open, and on return to the tab.
+(function () {
+    var row = document.getElementById('admStatRow');
+    if (!row || !window.fetch) return;
+    var url = row.dataset.url;
+    function refresh() {
+        if (document.hidden) return;
+        fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' }, cache: 'no-store' })
+            .then(function (resp) { return resp.ok ? resp.json() : null; })
+            .then(function (data) {
+                if (!data) return;
+                document.querySelectorAll('[data-count]').forEach(function (el) {
+                    var value = data[el.dataset.count];
+                    if (value !== undefined && el.textContent !== String(value)) el.textContent = value;
+                });
+            })
+            .catch(function () {});
+    }
+    setInterval(refresh, 20000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('pageshow', function (ev) { if (ev.persisted) refresh(); });
+})();
+</script>
 <script src="https://cdn.jsdelivr.net/npm/tinymce@6.8.5/tinymce.min.js" referrerpolicy="origin"></script>
 <script src="{{ url_for('static', filename='js/admission_image_crop.js') }}?v=3"></script>
 <script>

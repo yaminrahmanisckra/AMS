@@ -30,7 +30,15 @@
       <p>{{ assignment.assessment.instructions }}</p>
       {% for item in items %}
         <section class="border-top pt-3 mt-3">
-          <div class="small text-muted">Question {{ loop.index }} · {{ item.subcompetency.code }} — {{ item.subcompetency.name }}</div>
+          <div class="small text-muted">Question {{ loop.index }} · {{ item.subcompetency.code }} — {{ item.subcompetency.name }} · {{ item.max_score }} mark{{ 's' if item.max_score != 1 }}</div>
+          {% if item.rubric_data.role %}
+            <div class="mb-1">
+              <span class="badge text-bg-light">{{ 'Quick check' if item.rubric_data.role == 'quick' else 'Applied answer' }}</span>
+              {% if item.rubric_data.bloom_level %}<span class="badge text-bg-secondary">Bloom: {{ item.rubric_data.bloom_level|title }}</span>{% endif %}
+              {% if item.structure_name %}<span class="badge text-bg-primary">{{ item.structure_name }}</span>{% endif %}
+              {% if item.rubric_data.action_verb %}<span class="badge text-bg-info">{{ item.rubric_data.action_verb }}</span>{% endif %}
+            </div>
+          {% endif %}
           <p class="mb-1">{{ item.prompt }}</p>
           {% if item.prompt_bn %}<p class="text-muted">{{ item.prompt_bn }}</p>{% endif %}
           {% if item.item_type == 'multiple_choice' %}
@@ -42,6 +50,7 @@
             <div><strong>Correct answer:</strong> {{ item.correct_answer }}</div>
           {% else %}
             <div><strong>Teacher review guidance:</strong> {{ item.rubric_data.teacher_review_guidance }}</div>
+            {% if item.rubric_data.model_answer_outline %}<div class="mt-1" style="white-space: pre-line;"><strong>Model answer outline:</strong> {{ item.rubric_data.model_answer_outline }}</div>{% endif %}
           {% endif %}
         </section>
       {% endfor %}

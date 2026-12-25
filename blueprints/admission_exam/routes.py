@@ -37,7 +37,7 @@ from . import admission_exam_bp
 from .models import (
     AdmissionCycle, AdmissionCommitteeMember, AdmissionCandidate,
     AdmissionCandidateDocument, AdmissionWaitingList, AdmissionWaitingListMember,
-    AdmissionNotice, AdmissionNoticeRecipient,
+    AdmissionNotice, AdmissionNoticeRecipient, AdmissionScriptCode,
     MERIT_LIST_KINDS, MERIT_LIST_KIND_LABELS,
 )
 from .fields import (
@@ -50,6 +50,7 @@ from .fields import (
     ACADEMIC_EXAM_ROWS, ACADEMIC_COL_SUFFIXES, ACADEMIC_FIELD_KEYS,
     academic_form_enabled, FILE_FIELD_KEYS,
     parse_academic_extra_rows, academic_display_rows, collect_academic_extra_rows,
+    ACADEMIC_EXTRA_ROWS_KEY,
     get_document_tags, serialize_document_tags, normalize_document_tags,
     DOCUMENT_STATUSES, DOCUMENT_ALLOWED_EXTS, DOCUMENT_MAX_BYTES, DOCUMENT_MAX_LABEL,
     get_declaration_text, serialize_declaration_text, default_declaration_text,
@@ -74,7 +75,11 @@ ADMIT_PDF_ENGINE = 'WEASY-STAMP-6'
 APP_FORM_PDF_ENGINE = 'APP-WEASY-3'
 
 PAYMENT_STATUSES = ('pending', 'verified', 'rejected')
-APPLICATION_STATUSES = ('submitted', 'eligible', 'selected', 'rejected')
+APPLICATION_STATUSES = ('submitted', 'eligible', 'viva', 'waiting', 'selected', 'rejected')
+# Status a merit list gives its members. When a candidate is on several lists,
+# the strongest wins: final (selected) > waiting > viva.
+MERIT_LIST_STATUS = {'viva': 'viva', 'waiting': 'waiting', 'final': 'selected'}
+MERIT_STATUS_RANK = ('viva', 'waiting', 'selected')
 RESULT_LIST_KINDS = {
     'eligible': {
         'title': 'Eligible Candidates',
@@ -3309,7 +3314,33 @@ def _filter_cycle_candidates(cycle):
             AdmissionCandidate.rocket_txn_id.ilike(like),
             AdmissionCandidate.bank_slip_txn_no.ilike(like),
         ))
+    merit_list_ids = _merit_filter_list_ids(cycle, request.values.get('merit'))
+    if merit_list_ids is not None:
+        # Only candidates on the chosen merit list(s), e.g. everyone called for viva.
+        on_lists = (
+            db.session.query(AdmissionWaitingListMember.candidate_id)
+            .filter(AdmissionWaitingListMember.waiting_list_id.in_(merit_list_ids or [0]))
+        )
+        q = q.filter(AdmissionCandidate.id.in_(on_lists))
+        # Viva boards call candidates by roll.
+        return _sort_by_roll(cycle, q.all()), payment, status, search
     return q.order_by(AdmissionCandidate.application_id).all(), payment, status, search
+
+
+def _merit_filter_list_ids(cycle, raw):
+    """List ids for the candidates-page 'On list' filter: 'viva', 'final', 'waiting' or one list id.
+
+    None means no filter.
+    """
+    raw = (raw or '').strip().lower()
+    if not raw:
+        return None
+    lists = AdmissionWaitingList.query.filter_by(cycle_id=cycle.id).all()
+    if raw in MERIT_LIST_KINDS:
+        return [wl.id for wl in lists if wl.kind_key == raw]
+    if raw.isdigit():
+        return [wl.id for wl in lists if wl.id == int(raw)]
+    return None
 
 
 def _merge_pdf_bytes_list(pdf_list):
@@ -3395,7 +3426,7 @@ def _result_list_candidates(cycle, kind):
         q = q.filter(
             AdmissionCandidate.application_status != 'rejected',
             db.or_(
-                AdmissionCandidate.application_status == 'eligible',
+                AdmissionCandidate.application_status.in_(('eligible', 'viva', 'waiting')),
                 db.and_(
                     AdmissionCandidate.roll_no.isnot(None),
                     AdmissionCandidate.roll_no != '',
@@ -3780,6 +3811,55 @@ def _build_merit_list_docx(cycle, waiting_list):
     return buf
 
 
+def _sync_merit_statuses(candidate_ids, *, skip_list_id=None, raise_only=False):
+    """Set each candidate's status from the merit lists they are on.
+
+    viva list -> 'viva', waiting list -> 'waiting', final list -> 'selected'
+    (strongest wins). A candidate taken off every list goes back to
+    'eligible' if their status came from a list. Rejected candidates are
+    never changed here. ``skip_list_id`` ignores a list that is being deleted.
+    ``raise_only`` only moves a status up (used for the catch-up of old data,
+    so a status the committee set by hand is never lowered).
+    Call before commit, after the membership change is flushed.
+    """
+    ids = {int(i) for i in candidate_ids if i is not None}
+    if not ids:
+        return 0
+    db.session.flush()
+    q = (
+        db.session.query(AdmissionWaitingListMember.candidate_id, AdmissionWaitingList.list_kind)
+        .join(AdmissionWaitingList, AdmissionWaitingList.id == AdmissionWaitingListMember.waiting_list_id)
+        .filter(AdmissionWaitingListMember.candidate_id.in_(ids))
+    )
+    if skip_list_id is not None:
+        q = q.filter(AdmissionWaitingList.id != skip_list_id)
+    best = {}
+    for cid, kind in q.all():
+        status = MERIT_LIST_STATUS.get((kind or 'waiting').strip().lower(), 'waiting')
+        if cid not in best or MERIT_STATUS_RANK.index(status) > MERIT_STATUS_RANK.index(best[cid]):
+            best[cid] = status
+    changed = 0
+    for c in AdmissionCandidate.query.filter(AdmissionCandidate.id.in_(ids)).all():
+        if c.application_status == 'rejected':
+            continue
+        if c.id in best:
+            new = best[c.id]
+            if raise_only and c.application_status in MERIT_STATUS_RANK and (
+                MERIT_STATUS_RANK.index(c.application_status) >= MERIT_STATUS_RANK.index(new)
+            ):
+                continue
+        elif raise_only:
+            continue
+        elif c.application_status in MERIT_STATUS_RANK:
+            new = 'eligible'
+        else:
+            continue
+        if c.application_status != new:
+            c.application_status = new
+            changed += 1
+    return changed
+
+
 def _next_waiting_list_position(waiting_list):
     row = (
         db.session.query(db.func.max(AdmissionWaitingListMember.position))
@@ -3810,6 +3890,7 @@ def _add_candidates_to_waiting_list(waiting_list, candidates):
         existing.add(c.id)
         pos += 1
         added += 1
+    _sync_merit_statuses([c.id for c in candidates])
     return added
 
 
@@ -3877,6 +3958,10 @@ def _candidates_in_mark_range(candidates, *, field='total', min_mark=None, max_m
 
 def _replace_waiting_list_members(waiting_list, candidates_in_order):
     """Clear a list and set members in the given merit order (1 = first)."""
+    old_ids = [
+        m.candidate_id
+        for m in AdmissionWaitingListMember.query.filter_by(waiting_list_id=waiting_list.id).all()
+    ]
     AdmissionWaitingListMember.query.filter_by(waiting_list_id=waiting_list.id).delete()
     for i, c in enumerate(candidates_in_order, start=1):
         db.session.add(AdmissionWaitingListMember(
@@ -3884,6 +3969,7 @@ def _replace_waiting_list_members(waiting_list, candidates_in_order):
             candidate_id=c.id,
             position=i,
         ))
+    _sync_merit_statuses(old_ids + [c.id for c in candidates_in_order])
     return len(candidates_in_order)
 
 
@@ -4436,6 +4522,143 @@ def _create_admission_notice(cycle, title, body, candidates, audience='selected'
     return notice, len(unique)
 
 
+def _notice_portal_url(cycle):
+    """Absolute candidate login URL for the cycle's admission portal."""
+    path = url_for('admission_exam.candidate_login', token=cycle.public_token)
+    return f'{public_app_url()}{path}'
+
+
+def _build_notice_email_entries(cycle, notice, candidates):
+    """One email entry per candidate with an email address (deduplicated)."""
+    from utils.email_safety import sanitize_header_text
+
+    portal_url = _notice_portal_url(cycle)
+    t = current_tenant()
+    org = t.display_with_university
+    title = sanitize_header_text(notice.title or 'New notice')
+    cycle_name = sanitize_header_text(cycle.name or 'Admission')
+    body = (notice.body or '').strip()
+    has_file = bool(notice.file_path)
+
+    entries = []
+    seen = set()
+    for c in candidates:
+        email = (getattr(c, 'email', None) or '').strip()
+        if not email or email.lower() in seen:
+            continue
+        seen.add(email.lower())
+        name = (c.full_name or 'Applicant').strip()
+        text_lines = [
+            f'Dear {name},',
+            '',
+            f'A new notice has been published for {cycle_name} ({org}).',
+            '',
+            f'Title: {notice.title}',
+            f'Application ID: {c.application_id}',
+            '',
+        ]
+        if body:
+            text_lines += [body, '']
+        if has_file:
+            text_lines += ['This notice has an attachment. Sign in to the admission portal to download it.', '']
+        text_lines += [
+            'Sign in to the admission portal with your Application ID and PIN:',
+            portal_url,
+            '',
+            'Regards,',
+            'Admission Committee',
+            org,
+        ]
+        html_parts = [
+            f'<p>Dear {escape(name)},</p>',
+            f'<p>A new notice has been published for <strong>{escape(cycle_name)}</strong> '
+            f'({escape(org)}).</p>',
+            '<ul>',
+            f'<li><strong>Title:</strong> {escape(notice.title)}</li>',
+            f'<li><strong>Application ID:</strong> {escape(c.application_id)}</li>',
+            '</ul>',
+        ]
+        if body:
+            html_parts.append(
+                '<div style="white-space:pre-wrap;border-left:3px solid #ccc;padding-left:10px;">'
+                f'{escape(body)}</div>'
+            )
+        if has_file:
+            html_parts.append(
+                '<p>This notice has an attachment. Sign in to the admission portal to download it.</p>'
+            )
+        html_parts += [
+            f'<p><a href="{escape(portal_url)}">Open the admission portal</a> '
+            '(sign in with your Application ID and PIN)</p>',
+            f'<p style="word-break:break-all;">{escape(portal_url)}</p>',
+            f'<p>Regards,<br>Admission Committee<br>{escape(org)}</p>',
+        ]
+        entries.append({
+            'recipient': email,
+            'subject': f'Admission notice: {title} — {cycle_name}',
+            'text_body': '\n'.join(text_lines) + '\n',
+            'html_body': ''.join(str(p) for p in html_parts),
+        })
+    return entries
+
+
+def _send_notice_emails_worker(app, notice_id, entries):
+    from utils.notification_email import send_notification_batch
+
+    with app.app_context():
+        try:
+            sent = send_notification_batch(None, entries)
+            app.logger.info(
+                'Admission notice %s email: %s sent (recipients=%s)',
+                notice_id, sent, len(entries),
+            )
+        except Exception as exc:  # pragma: no cover - logged only
+            app.logger.error('Admission notice %s email failed: %s', notice_id, exc, exc_info=True)
+
+
+def _email_admission_notice(cycle, notice, candidates):
+    """Email the notice to every recipient with an email address.
+
+    Sends in a background thread so a large cycle does not block the request.
+    Returns the number of emails queued (0 if SMTP is not configured).
+    """
+    from utils.notification_email import _notification_smtp_configured
+
+    try:
+        if not _notification_smtp_configured():
+            current_app.logger.error(
+                'admission notice email skipped: set NOTIFICATION_MAIL_USERNAME/PASSWORD/SENDER'
+            )
+            return 0
+        entries = _build_notice_email_entries(cycle, notice, candidates)
+    except Exception as exc:
+        current_app.logger.error('Admission notice email prep failed: %s', exc, exc_info=True)
+        return 0
+    if not entries:
+        return 0
+    app = current_app._get_current_object()
+    if app.config.get('TESTING'):
+        _send_notice_emails_worker(app, notice.id, entries)
+    else:
+        import threading
+
+        threading.Thread(
+            target=_send_notice_emails_worker,
+            args=(app, notice.id, entries),
+            daemon=True,
+        ).start()
+    return len(entries)
+
+
+def _notice_sent_message(n, emailed):
+    msg = f'Notice sent to {n} candidate(s).'
+    if emailed:
+        msg += f' Email queued for {emailed} applicant(s) with an email address.'
+    else:
+        msg += ' No email sent (no applicant email on file, or notification email is not configured).'
+    return msg
+
+
 @admission_exam_bp.route('/apply/<token>/dashboard')
 @candidate_required
 def candidate_dashboard(cycle, candidate):
@@ -4983,21 +5206,53 @@ def cycle_new():
     return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
 
 
+def _cycle_counts(cycle):
+    """Numbers for the cycle dashboard tiles."""
+    _catch_up_merit_statuses(cycle)
+    return {
+        'total': cycle.candidates.count(),
+        'payment_pending': cycle.candidates.filter_by(payment_status='pending').count(),
+        'payment_verified': cycle.candidates.filter_by(payment_status='verified').count(),
+        'payment_rejected': cycle.candidates.filter_by(payment_status='rejected').count(),
+        'eligible': len(_result_list_candidates(cycle, 'eligible')),
+        'viva': cycle.candidates.filter_by(application_status='viva').count(),
+        'waiting': cycle.candidates.filter_by(application_status='waiting').count(),
+        'selected': cycle.candidates.filter_by(application_status='selected').count(),
+        'seat_labels': len(_seat_label_candidates(cycle)),
+        'rolls_assigned': cycle.candidates.filter(
+            AdmissionCandidate.roll_no.isnot(None), AdmissionCandidate.roll_no != '',
+        ).count(),
+    }
+
+
+def _catch_up_merit_statuses(cycle):
+    """Raise statuses of candidates put on merit lists before statuses followed the lists."""
+    member_ids = [
+        cid for (cid,) in db.session.query(AdmissionWaitingListMember.candidate_id)
+        .join(AdmissionWaitingList, AdmissionWaitingList.id == AdmissionWaitingListMember.waiting_list_id)
+        .filter(AdmissionWaitingList.cycle_id == cycle.id).all()
+    ]
+    if _sync_merit_statuses(member_ids, raise_only=True):
+        db.session.commit()
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/counts.json')
+@login_required
+@cycle_access_required
+def cycle_counts_json(cycle):
+    """Live numbers for the dashboard tiles (the page polls this)."""
+    resp = jsonify(_cycle_counts(cycle))
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 @admission_exam_bp.route('/cycle/<int:cycle_id>')
 @login_required
 @cycle_access_required
 def cycle_detail(cycle):
     users = _committee_eligible_users()
     member_user_ids = {m.user_id for m in cycle.committee_members}
-    counts = {
-        'total': cycle.candidates.count(),
-        'payment_pending': cycle.candidates.filter_by(payment_status='pending').count(),
-        'payment_verified': cycle.candidates.filter_by(payment_status='verified').count(),
-        'payment_rejected': cycle.candidates.filter_by(payment_status='rejected').count(),
-        'eligible': len(_result_list_candidates(cycle, 'eligible')),
-        'selected': cycle.candidates.filter_by(application_status='selected').count(),
-        'rolls_assigned': cycle.candidates.filter(AdmissionCandidate.roll_no.isnot(None)).count(),
-    }
+    counts = _cycle_counts(cycle)
     public_url = url_for('admission_exam.landing', token=cycle.public_token, _external=True)
     landing_payload = _parse_landing_payload(cycle.instructions)
     landing_sections = landing_payload['sections']
@@ -5032,7 +5287,19 @@ def cycle_detail(cycle):
                            merit_lists_by_kind=merit_lists_by_kind,
                            merit_kind_labels=MERIT_LIST_KIND_LABELS,
                            can_manage=_user_is_manager() or cycle.id in _user_committee_cycle_ids(),
-                           can_edit_committee=_user_is_manager())
+                           can_edit_committee=_user_is_manager(),
+                           **_coding_flags(cycle))
+
+
+def _coding_flags(cycle):
+    """Who may open Coded Scripts and set coding duties (lazy import: no cycle)."""
+    from .coding_routes import _can_see_coding, _is_chairman
+
+    is_chair = _is_chairman(cycle)
+    return {
+        'can_see_coding': _can_see_coding(cycle),
+        'can_set_coding_duty': is_chair or _user_is_manager(),
+    }
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/document-tags', methods=['POST'])
@@ -5341,7 +5608,10 @@ def committee_add(cycle):
     if cycle.committee_members.filter_by(user_id=user.id).first():
         flash('This user is already a committee member.', 'warning')
         return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
-    db.session.add(AdmissionCommitteeMember(cycle_id=cycle.id, user_id=user.id, position=position))
+    coding_duty = AdmissionCommitteeMember.pack_coding_duties(request.form.getlist('coding_duty'))
+    db.session.add(AdmissionCommitteeMember(
+        cycle_id=cycle.id, user_id=user.id, position=position, coding_duty=coding_duty,
+    ))
     db.session.commit()
     flash(f'{user.full_name} added to the committee.', 'success')
     return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
@@ -5385,8 +5655,10 @@ def cycle_delete(cycle):
 @login_required
 @cycle_access_required
 def candidates_list(cycle):
-    candidates, payment, status, search = _filter_cycle_candidates(cycle)
     waiting_lists = _ensure_standard_merit_lists(cycle)
+    _catch_up_merit_statuses(cycle)
+    candidates, payment, status, search = _filter_cycle_candidates(cycle)
+    merit = (request.args.get('merit') or '').strip().lower()
     return render_template(
         'admission_exam/admin_candidates.html',
         cycle=cycle,
@@ -5394,6 +5666,8 @@ def candidates_list(cycle):
         payment=payment,
         status=status,
         search=search,
+        merit=merit if _merit_filter_list_ids(cycle, merit) is not None else '',
+        written_locked=bool(cycle.coding_enabled) and not cycle.rolls_revealed_at,
         waiting_lists=waiting_lists,
         merit_lists_by_kind={
             'viva': [wl for wl in waiting_lists if wl.kind_key == 'viva'],
@@ -5443,7 +5717,8 @@ def cycle_notices(cycle):
                 file_storage=request.files.get('notice_file'),
             )
             db.session.commit()
-            flash(f'Notice sent to {n} candidate(s).', 'success')
+            emailed = _email_admission_notice(cycle, notice, targets)
+            flash(_notice_sent_message(n, emailed), 'success')
             return redirect(url_for('admission_exam.cycle_notice_detail', cycle_id=cycle.id, notice_id=notice.id))
         except ValueError as e:
             flash(str(e), 'danger')
@@ -5585,7 +5860,10 @@ def candidate_send_notice(candidate):
             file_storage=request.files.get('notice_file'),
         )
         db.session.commit()
-        flash(f'Notice sent to {candidate.application_id}.', 'success')
+        emailed = _email_admission_notice(cycle, notice, [candidate])
+        msg = f'Notice sent to {candidate.application_id}.'
+        msg += ' Email sent.' if emailed else ' No email sent (no email on file, or notification email is not configured).'
+        flash(msg, 'success')
         return redirect(url_for('admission_exam.cycle_notice_detail', cycle_id=cycle.id, notice_id=notice.id))
     except ValueError as e:
         flash(str(e), 'danger')
@@ -5619,6 +5897,9 @@ def candidates_save_marks(cycle):
     }
     updated = 0
     errors = 0
+    # With coded answer scripts, written marks come only from the coded marks
+    # sheet when the chairman reveals the rolls.
+    written_locked = bool(cycle.coding_enabled) and not cycle.rolls_revealed_at
     for cid in ids:
         c = candidates.get(cid)
         if not c:
@@ -5626,7 +5907,7 @@ def candidates_save_marks(cycle):
         try:
             if _apply_candidate_marks(
                 c,
-                request.form.get(f'written_{cid}'),
+                c.written_marks if written_locked else request.form.get(f'written_{cid}'),
                 request.form.get(f'viva_{cid}'),
                 request.form.get(f'total_{cid}'),
             ):
@@ -5645,7 +5926,65 @@ def candidates_save_marks(cycle):
         payment=request.form.get('payment') or None,
         status=request.form.get('status') or None,
         search=request.form.get('search') or None,
+        merit=request.form.get('merit') or None,
     ))
+
+
+def _finite_mark(raw):
+    """Like _parse_optional_mark, but refuses NaN / infinity and negative marks."""
+    value = _parse_optional_mark(raw)
+    if value is not None and (value != value or value in (float('inf'), float('-inf')) or value < 0):
+        raise ValueError('bad mark')
+    return value
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/candidates/marks/auto-save', methods=['POST'])
+@login_required
+@cycle_access_required
+def candidates_marks_autosave(cycle):
+    """Autosave marks typed in the candidates table.
+
+    JSON: {"rows": [{"id": 5, "written": "40", "viva": "12", "total": ""}]}.
+    Only the fields sent are changed; a missing field keeps its saved value.
+    """
+    data = request.get_json(silent=True) or {}
+    rows = data.get('rows') if isinstance(data.get('rows'), list) else []
+    rows = [r for r in rows if isinstance(r, dict)][:500]
+    try:
+        ids = [int(r.get('id')) for r in rows]
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'message': 'Bad request.'}), 400
+    candidates = {
+        c.id: c
+        for c in AdmissionCandidate.query.filter(
+            AdmissionCandidate.id.in_(ids or [0]),
+            AdmissionCandidate.cycle_id == cycle.id,
+        ).all()
+    }
+    # With coded answer scripts, written marks come only from the reveal.
+    written_locked = bool(cycle.coding_enabled) and not cycle.rolls_revealed_at
+    saved, errors = {}, []
+    for row, cid in zip(rows, ids):
+        c = candidates.get(cid)
+        if not c:
+            errors.append(cid)
+            continue
+        try:
+            written = c.written_marks if written_locked or 'written' not in row else _finite_mark(row.get('written'))
+            viva = _finite_mark(row.get('viva')) if 'viva' in row else c.viva_marks
+            total = _finite_mark(row.get('total')) if 'total' in row else c.total_marks
+        except ValueError:
+            errors.append(cid)
+            continue
+        if total is None and written is not None and viva is not None:
+            total = round(written + viva, 4)
+        c.written_marks, c.viva_marks, c.total_marks = written, viva, total
+        saved[str(cid)] = {'written': written, 'viva': viva, 'total': total}
+    db.session.commit()
+    reply = {'ok': not errors, 'saved': saved, 'errors': errors}
+    if errors:
+        reply['message'] = f'{len(errors)} row(s) not saved: check the numbers.'
+    return jsonify(reply), (200 if saved or not errors else 400)
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/candidates/assign-by-marks', methods=['POST'])
@@ -6261,6 +6600,160 @@ def export_result_list_pdf(cycle, kind):
     )
 
 
+def _seat_label_text(value):
+    """Keep Bangla for shaping; make other text safe for the standard PDF font."""
+    text = (value or '').strip()
+    return text if _contains_bengali(text) else _rl_safe_text(text)
+
+
+def _unshaped_text_flowable(text, font_name, size):
+    """Single line of plain text at its natural width."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.platypus import Flowable
+
+    class _PlainLine(Flowable):
+        def wrap(self, _avail_width, _avail_height):
+            self.width = stringWidth(text, font_name, size)
+            self.height = size * 1.35
+            return self.width, self.height
+
+        def draw(self):
+            self.canv.setFont(font_name, size)
+            self.canv.drawString(0, size * 0.3, text)
+
+    return _PlainLine()
+
+
+def _seat_label_shaped_text(text, size):
+    """Shaped flowable for Bangla text; None for text the standard font can draw."""
+    if not _contains_bengali(text):
+        return None
+    flowable = _bangla_weasy_image_flowable(text, font_size=size)
+    if flowable is None:
+        flowable = _shaped_bangla_flowable(text, font_size=size)
+        if flowable is None or not getattr(flowable, '_ok', False):
+            current_app.logger.error('Seat label Bangla text could not be shaped: %r', text[:60])
+            # Matras may be misplaced, but one name must not block every label.
+            return _unshaped_text_flowable(text, _register_admit_unicode_font(), size)
+    return flowable
+
+
+def _sort_by_roll(cycle, candidates):
+    """Roll order; candidates without a roll go last, by Application ID."""
+    prefix = cycle.roll_prefix or ''
+
+    def sort_key(candidate):
+        roll = (candidate.roll_no or '').strip()
+        number = _roll_numeric_part(roll, prefix)
+        return (not roll, number is None, number or 0, roll, candidate.application_id)
+
+    return sorted(candidates, key=sort_key)
+
+
+def _seat_label_candidates(cycle):
+    """Eligible candidates who already have a roll, in roll order."""
+    return _sort_by_roll(cycle, [
+        c for c in _result_list_candidates(cycle, 'eligible') if (c.roll_no or '').strip()
+    ])
+
+
+def _printable_candidate_rows(candidates):
+    """Roll, name and photo of each candidate for seat labels / attendance sheets."""
+    rows = []
+    for c in candidates:
+        # Not _photo_abs_path: it can fall back to another candidate's photo.
+        path = _resolve_upload_path(c.photo_path) if c.photo_path else None
+        rows.append({
+            'roll': _rl_safe_text((c.roll_no or '').strip()),
+            'name': _seat_label_text(c.full_name),
+            'photo': _image_bytes_for_pdf(path) if path else None,
+        })
+    return rows
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/seat-labels.pdf')
+@login_required
+@cycle_access_required
+def export_seat_labels_pdf(cycle):
+    """Printable seat labels (roll, photo, name) to cut out and paste on benches."""
+    from .seat_labels import render_seat_labels_pdf
+
+    candidates = _seat_label_candidates(cycle)
+    if not candidates:
+        flash('No eligible candidate has a roll number yet. Assign roll numbers first.', 'warning')
+        return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
+
+    try:
+        labels = _printable_candidate_rows(candidates)
+        pdf_bytes = render_seat_labels_pdf(_seat_label_text(cycle.name), labels, _seat_label_shaped_text)
+    except Exception as e:
+        current_app.logger.exception('Seat labels PDF failed for cycle %s', cycle.id)
+        flash_exception(e, 'Could not generate seat labels PDF.', 'danger')
+        return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
+    slug = re.sub(r'[^A-Za-z0-9_-]+', '_', cycle.public_token or str(cycle.id))
+    return send_file(
+        io.BytesIO(pdf_bytes),
+        mimetype='application/pdf',
+        as_attachment=True,
+        download_name=f'seat_labels_{slug}_{datetime.utcnow().strftime("%Y%m%d")}.pdf',
+    )
+
+
+def _attendance_candidates(cycle, exam):
+    """Written: the Eligible list. Viva: members of the Nominated for Viva list(s)."""
+    if exam == 'written':
+        return _sort_by_roll(cycle, _result_list_candidates(cycle, 'eligible'))
+    lists = AdmissionWaitingList.query.filter_by(cycle_id=cycle.id, list_kind='viva').all()
+    unique = {c.id: c for wl in lists for c in wl.ordered_candidates()}
+    # Roll order, so the sheet does not reveal the merit order to candidates.
+    return _sort_by_roll(cycle, unique.values())
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/attendance/<any(written, viva):exam>.pdf')
+@login_required
+@cycle_access_required
+def export_attendance_pdf(cycle, exam):
+    """Printable attendance sheet for the written exam or the viva."""
+    from .attendance_sheet import render_attendance_pdf
+
+    candidates = _attendance_candidates(cycle, exam)
+    if not candidates:
+        list_name = 'Eligible' if exam == 'written' else MERIT_LIST_KIND_LABELS['viva']
+        flash(f'The “{list_name}” list is empty, so there is no attendance sheet to print.', 'warning')
+        return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
+    blank = '_' * 24
+    if exam == 'written':
+        heading = 'Attendance Sheet - Written Examination'
+        signer = 'Signature of Invigilator'
+        date, venue = cycle.exam_date or blank, cycle.exam_venue or blank
+    else:
+        # The cycle's date and venue are for the written exam.
+        heading = 'Attendance Sheet - Viva Voce'
+        signer = 'Signature of Board Member'
+        date = venue = blank
+    try:
+        pdf_bytes = render_attendance_pdf(
+            _seat_label_text(current_tenant().display_with_university),
+            _seat_label_text(cycle.name),
+            heading,
+            _seat_label_text(f'Date: {date}     Venue: {venue}'),
+            signer,
+            _printable_candidate_rows(candidates),
+            _seat_label_shaped_text,
+        )
+    except Exception as e:
+        current_app.logger.exception('Attendance PDF failed for cycle %s (%s)', cycle.id, exam)
+        flash_exception(e, 'Could not generate attendance sheet PDF.', 'danger')
+        return redirect(url_for('admission_exam.cycle_detail', cycle_id=cycle.id))
+    slug = re.sub(r'[^A-Za-z0-9_-]+', '_', cycle.public_token or str(cycle.id))
+    return send_file(
+        io.BytesIO(pdf_bytes),
+        mimetype='application/pdf',
+        as_attachment=True,
+        download_name=f'attendance_{exam}_{slug}_{datetime.utcnow().strftime("%Y%m%d")}.pdf',
+    )
+
+
 @admission_exam_bp.route('/cycle/<int:cycle_id>/waiting-lists', methods=['POST'])
 @login_required
 @cycle_access_required
@@ -6368,6 +6861,8 @@ def waiting_list_rename(cycle, list_id):
 def waiting_list_delete(cycle, list_id):
     waiting_list = _waiting_list_for_cycle(cycle, list_id)
     name = waiting_list.name
+    member_ids = [m.candidate_id for m in waiting_list.members.all()]
+    _sync_merit_statuses(member_ids, skip_list_id=waiting_list.id)
     db.session.delete(waiting_list)
     db.session.commit()
     flash(f'Waiting list “{name}” deleted.', 'warning')
@@ -6507,9 +7002,11 @@ def waiting_list_members(cycle, list_id):
         if not member:
             flash('Member not found.', 'danger')
             return redirect(detail)
+        removed_candidate_id = member.candidate_id
         db.session.delete(member)
         db.session.flush()
         _renumber_waiting_list(waiting_list)
+        _sync_merit_statuses([removed_candidate_id])
         db.session.commit()
         flash('Candidate removed from the waiting list.', 'success')
         return redirect(detail)
@@ -6705,8 +7202,78 @@ def candidate_reset_pin(candidate):
     pin = _generate_pin()
     candidate.set_pin(pin)
     db.session.commit()
-    flash(f'New PIN for {candidate.application_id}: {pin} — share it with the candidate securely; it will not be shown again.', 'success')
+    emailed = _email_new_pin(candidate, pin)
+    msg = f'New PIN for {candidate.application_id}: {pin} — it will not be shown again.'
+    if emailed:
+        msg += f' Application ID and new PIN emailed to {candidate.email}.'
+    else:
+        msg += (' Email NOT sent (no email on file, notification email not configured, '
+                'or sending failed) — share it with the candidate securely.')
+    flash(msg, 'success' if emailed else 'warning')
     return redirect(url_for('admission_exam.candidate_detail', candidate_id=candidate.id))
+
+
+def _build_pin_reset_email(candidate, pin):
+    """Email entry carrying the Application ID (username) and the new PIN."""
+    from utils.email_safety import sanitize_header_text
+
+    cycle = candidate.cycle
+    portal_url = _notice_portal_url(cycle)
+    org = current_tenant().display_with_university
+    cycle_name = sanitize_header_text(cycle.name or 'Admission')
+    name = (candidate.full_name or 'Applicant').strip()
+    text_body = (
+        f'Dear {name},\n\n'
+        f'Your admission portal PIN for {cycle_name} ({org}) has been reset.\n\n'
+        f'Application ID (username): {candidate.application_id}\n'
+        f'New PIN: {pin}\n\n'
+        'Sign in to the admission portal:\n'
+        f'{portal_url}\n\n'
+        'Keep this PIN private. If you did not request a reset, contact the Admission Committee.\n\n'
+        'Regards,\nAdmission Committee\n'
+        f'{org}\n'
+    )
+    html_body = (
+        f'<p>Dear {escape(name)},</p>'
+        f'<p>Your admission portal PIN for <strong>{escape(cycle_name)}</strong> '
+        f'({escape(org)}) has been reset.</p>'
+        '<ul>'
+        f'<li><strong>Application ID (username):</strong> {escape(candidate.application_id)}</li>'
+        f'<li><strong>New PIN:</strong> {escape(pin)}</li>'
+        '</ul>'
+        f'<p><a href="{escape(portal_url)}">Open the admission portal</a></p>'
+        f'<p style="word-break:break-all;">{escape(portal_url)}</p>'
+        '<p>Keep this PIN private. If you did not request a reset, contact the Admission Committee.</p>'
+        f'<p>Regards,<br>Admission Committee<br>{escape(org)}</p>'
+    )
+    return {
+        'recipient': candidate.email,
+        'subject': f'Admission portal PIN reset — {cycle_name}',
+        'text_body': text_body,
+        'html_body': html_body,
+    }
+
+
+def _email_new_pin(candidate, pin):
+    """Send the new PIN to the candidate. Returns True if SMTP accepted it."""
+    from utils.notification_email import (
+        _notification_smtp_configured, send_notification_batch,
+    )
+
+    if not (candidate.email or '').strip():
+        return False
+    try:
+        if not _notification_smtp_configured():
+            current_app.logger.error(
+                'PIN reset email skipped: set NOTIFICATION_MAIL_USERNAME/PASSWORD/SENDER'
+            )
+            return False
+        return send_notification_batch(None, [_build_pin_reset_email(candidate, pin)]) == 1
+    except Exception as exc:
+        current_app.logger.error(
+            'PIN reset email failed for candidate %s: %s', candidate.id, exc, exc_info=True,
+        )
+        return False
 
 
 @admission_exam_bp.route('/candidate/<int:candidate_id>/edit', methods=['POST'])
@@ -6725,14 +7292,36 @@ def candidate_edit(candidate):
         if bn_err:
             flash(bn_err, 'danger')
             return redirect(url_for('admission_exam.candidate_detail', candidate_id=candidate.id))
-    candidate.extra_fields = json.dumps(
-        _collect_extra_fields(
-            request.form,
-            cycle=candidate.cycle,
-            existing=_parse_extra_fields(candidate),
-        ),
-        ensure_ascii=False,
+    extra = _collect_extra_fields(
+        request.form,
+        cycle=candidate.cycle,
+        existing=_parse_extra_fields(candidate),
     )
+    # Academic table cells are saved even when the cycle schema does not list them as extras.
+    for key in ACADEMIC_FIELD_KEYS:
+        if key in request.form:
+            extra[key] = (request.form.get(key) or '').strip()
+    if request.form.get('academic_extra_rows_present'):
+        # The admin form always posts this marker, so removing every added row clears them.
+        extra[ACADEMIC_EXTRA_ROWS_KEY] = collect_academic_extra_rows(request.form)
+    candidate.extra_fields = json.dumps(extra, ensure_ascii=False)
+
+    if candidate.payment_method == 'agrani_bank':
+        if 'bank_slip_txn_no' in request.form:
+            candidate.bank_slip_txn_no = (request.form.get('bank_slip_txn_no') or '').strip()[:80] or None
+        bank_slip = request.files.get('bank_slip')
+        if bank_slip and bank_slip.filename:
+            slip_path, slip_err = _save_bank_slip(candidate.cycle, candidate.application_id, bank_slip)
+            if slip_err:
+                flash(slip_err, 'danger')
+                return redirect(url_for('admission_exam.candidate_detail', candidate_id=candidate.id))
+            candidate.bank_slip_path = slip_path
+    else:
+        if 'rocket_txn_id' in request.form:
+            candidate.rocket_txn_id = (request.form.get('rocket_txn_id') or '').strip()[:60] or None
+        if 'rocket_sender_phone' in request.form:
+            candidate.rocket_sender_phone = (request.form.get('rocket_sender_phone') or '').strip()[:30] or None
+
     photo = request.files.get('photo')
     if photo and photo.filename:
         photo_path, photo_err = _save_photo(candidate.cycle, candidate.application_id, photo)
@@ -6765,6 +7354,13 @@ def _purge_candidates(candidates):
         .filter(AdmissionWaitingListMember.candidate_id.in_(ids))
         .delete(synchronize_session=False)
     )
+    # Free any answer-script code linked to a deleted candidate.
+    (
+        AdmissionScriptCode.query
+        .filter(AdmissionScriptCode.candidate_id.in_(ids))
+        .update({'candidate_id': None, 'linked_by': None, 'linked_at': None},
+                synchronize_session=False)
+    )
     for c in candidates:
         db.session.delete(c)
     return len(candidates)
@@ -6783,6 +7379,43 @@ def candidate_delete(candidate):
 
 
 # --- Export ----------------------------------------------------------------
+
+APPLICATION_STATUS_LABELS = {
+    'submitted': 'Submitted', 'eligible': 'Eligible', 'viva': 'Nominated for Viva',
+    'waiting': 'Waiting List', 'selected': 'Selected', 'rejected': 'Rejected',
+}
+
+
+def _status_label(status):
+    return APPLICATION_STATUS_LABELS.get((status or '').strip().lower(), status or '')
+
+
+def _candidate_filter_bits(cycle, payment, status, search):
+    """Human-readable parts of the candidates-page filter, for export headers."""
+    bits = []
+    if payment:
+        bits.append(f'Payment: {payment.title()}')
+    if status:
+        bits.append(f'Status: {_status_label(status)}')
+    merit = (request.values.get('merit') or '').strip().lower()
+    if _merit_filter_list_ids(cycle, merit) is not None:
+        if merit in MERIT_LIST_KINDS:
+            bits.append(f'On list: {MERIT_LIST_KIND_LABELS.get(merit, merit)}')
+        else:
+            wl = AdmissionWaitingList.query.filter_by(cycle_id=cycle.id, id=int(merit)).first()
+            if wl:
+                bits.append(f'On list: {wl.name}')
+    if search:
+        bits.append(f'Search: {search}')
+    return bits
+
+
+def _export_file_suffix(cycle, payment, status):
+    merit = (request.values.get('merit') or '').strip().lower()
+    bits = [b for b in (payment, status) if b]
+    if _merit_filter_list_ids(cycle, merit) is not None:
+        bits.append(merit if merit in MERIT_LIST_KINDS else f'list{merit}')
+    return ('_' + '_'.join(bits)) if bits else ''
 
 def _format_mark_cell(value):
     if value is None:
@@ -6826,7 +7459,7 @@ def export_candidates(cycle):
             c.rocket_txn_id or '', c.rocket_sender_phone or '',
             getattr(c, 'bank_slip_txn_no', None) or '',
             'Yes' if getattr(c, 'bank_slip_path', None) else '',
-            c.payment_status, c.payment_note or '', c.application_status,
+            c.payment_status, c.payment_note or '', _status_label(c.application_status),
             _format_mark_cell(c.written_marks),
             _format_mark_cell(c.viva_marks),
             _format_mark_cell(c.total_marks),
@@ -6839,8 +7472,7 @@ def export_candidates(cycle):
     wb.save(buffer)
     buffer.seek(0)
     safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', cycle.name).strip('_') or 'cycle'
-    suffix_bits = [b for b in (payment, status) if b]
-    suffix = ('_' + '_'.join(suffix_bits)) if suffix_bits else ''
+    suffix = _export_file_suffix(cycle, payment, status)
     return send_file(buffer,
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                      as_attachment=True, download_name=f'candidates_{safe_name}{suffix}.xlsx')
@@ -6858,14 +7490,9 @@ def export_candidates_marks_xlsx(cycle):
     ws = wb.active
     ws.title = 'Marks'
     ws.append([cycle.name, 'Candidate Marks'])
-    filter_bits = []
-    if payment:
-        filter_bits.append(f'Payment={payment}')
-    if status:
-        filter_bits.append(f'Status={status}')
-    if search:
-        filter_bits.append(f'Search={search}')
+    filter_bits = _candidate_filter_bits(cycle, payment, status, search)
     ws.append(['Filter', ', '.join(filter_bits) if filter_bits else 'All candidates'])
+    ws.append(['Candidates', len(candidates)])
     ws.append([])
     ws.append([
         'SL', 'Application ID', 'Roll No', 'Name', 'Phone',
@@ -6879,7 +7506,7 @@ def export_candidates_marks_xlsx(cycle):
             c.full_name,
             c.phone or '',
             c.payment_status or '',
-            c.application_status or '',
+            _status_label(c.application_status),
             _format_mark_cell(c.written_marks),
             _format_mark_cell(c.viva_marks),
             _format_mark_cell(c.total_marks),
@@ -6892,7 +7519,7 @@ def export_candidates_marks_xlsx(cycle):
         buf,
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         as_attachment=True,
-        download_name=f'marks_{safe_name}.xlsx',
+        download_name=f'marks_{safe_name}{_export_file_suffix(cycle, payment, status)}.xlsx',
     )
 
 
@@ -6901,18 +7528,28 @@ def export_candidates_marks_xlsx(cycle):
 @cycle_access_required
 def export_candidates_marks_pdf(cycle):
     """PDF of marks for the current candidates filter (or all)."""
+    return _candidates_pdf_response(cycle, full=False)
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/candidates.pdf')
+@login_required
+@cycle_access_required
+def export_candidates_list_pdf(cycle):
+    """Landscape PDF list: IDs, roll, contact, payment, status and marks, for the current filter."""
+    return _candidates_pdf_response(cycle, full=True)
+
+
+def _candidates_pdf_response(cycle, *, full):
     from utils.timezone import format_bd as _fmt
 
     candidates, payment, status, search = _filter_cycle_candidates(cycle)
-    filter_bits = []
-    if payment:
-        filter_bits.append(f'Payment: {payment}')
-    if status:
-        filter_bits.append(f'Status: {status}')
-    if search:
-        filter_bits.append(f'Search: {search}')
+    filter_bits = _candidate_filter_bits(cycle, payment, status, search)
     html = render_template(
         'admission_exam/candidates_marks_pdf.html',
+        full=full,
+        status_label=_status_label,
+        payment_label=lambda c: PAYMENT_METHOD_LABELS.get(
+            (getattr(c, 'payment_method', None) or DEFAULT_PAYMENT_METHOD).strip().lower(), ''),
         cycle=cycle,
         candidates=candidates,
         tenant=current_tenant(),
@@ -6924,11 +7561,12 @@ def export_candidates_marks_pdf(cycle):
     )
     pdf_bytes = _write_pdf(html)
     safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', cycle.name).strip('_') or 'cycle'
+    prefix = 'candidates' if full else 'marks'
     return send_file(
         io.BytesIO(pdf_bytes),
         mimetype='application/pdf',
         as_attachment=True,
-        download_name=f'marks_{safe_name}.pdf',
+        download_name=f'{prefix}_{safe_name}{_export_file_suffix(cycle, payment, status)}.pdf',
     )
 
 

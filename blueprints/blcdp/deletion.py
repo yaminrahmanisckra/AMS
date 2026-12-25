@@ -26,6 +26,7 @@ from .models import (
     BLCDPTask,
     BLCDPTaskAssignment,
     BLCDPTaskPrerequisite,
+    BLCDPTutorMessage,
 )
 
 
@@ -121,6 +122,9 @@ def _delete_task_assignments(assignment_ids):
     ).delete(synchronize_session=False)
     BLCDPSubmission.query.filter(
         BLCDPSubmission.id.in_(submission_ids or [-1]),
+    ).delete(synchronize_session=False)
+    BLCDPTutorMessage.query.filter(
+        BLCDPTutorMessage.assignment_id.in_(assignment_ids),
     ).delete(synchronize_session=False)
     BLCDPTaskAssignment.query.filter(
         BLCDPTaskAssignment.id.in_(assignment_ids),

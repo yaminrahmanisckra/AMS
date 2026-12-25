@@ -15312,62 +15312,85 @@ def move_question_bank_folders():
 @class_management_bp.route('/question-bank/upload', methods=['POST'])
 @login_required
 def upload_question_bank_file():
-    """Upload one or multiple question PDFs (teaching staff / admin only)."""
+    """Upload one or multiple question PDFs (teaching staff / admin only).
+
+    The page sends a multi-file selection one file per request (with
+    X-Requested-With), so a batch is not capped by MAX_CONTENT_LENGTH as a whole;
+    those calls get JSON back instead of a flash + redirect.
+    """
+    from werkzeug.exceptions import RequestEntityTooLarge
+
+    wants_json = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+
+    def _done(ok, message, category=None, status=200, uploaded=0):
+        if wants_json:
+            return jsonify({'success': ok, 'message': message, 'uploaded': uploaded}), status
+        flash(message, category or ('success' if ok else 'error'))
+        return redirect(url_for('class_management.question_bank'))
+
     if not _qb_is_staff():
-        flash('Only teaching staff can upload question papers.', 'error')
-        return redirect(url_for('class_management.question_bank'))
-
-    folder_name = (request.form.get('folder_name') or '').strip()
-    question_year = (request.form.get('question_year') or '').strip()
-    title = (request.form.get('title') or '').strip()  # optional (used as common title/prefix)
-    file_kind = 'question'
-
-    if not folder_name or not question_year:
-        flash('Folder name and year are required.', 'error')
-        return redirect(url_for('class_management.question_bank'))
-
-    # Upload allowed only inside existing folders.
-    existing_folder = QuestionBankFolder.query.filter(
-        func.lower(QuestionBankFolder.name) == folder_name.lower()
-    ).first()
-    if not existing_folder:
-        flash('Please upload inside an existing folder.', 'error')
-        return redirect(url_for('class_management.question_bank'))
+        return _done(False, 'Only teaching staff can upload question papers.', status=403)
 
     try:
+        folder_name = (request.form.get('folder_name') or '').strip()
+        question_year = (request.form.get('question_year') or '').strip()
+        title = (request.form.get('title') or '').strip()  # optional (used as common title/prefix)
+        title_as_prefix = request.form.get('title_mode') == 'prefix'
         files = request.files.getlist('files')
         if not files:
             # backward compatibility: old single input name
             legacy_file = request.files.get('file')
             if legacy_file:
                 files = [legacy_file]
+    except RequestEntityTooLarge:
+        limit_mb = (current_app.config.get('MAX_CONTENT_LENGTH') or 0) // (1024 * 1024)
+        return _done(False, f'File is too large. Each upload must be under {limit_mb} MB.', status=413)
+    file_kind = 'question'
 
-        valid_files = [f for f in files if f and f.filename]
-        if not valid_files:
-            flash('Please choose at least one PDF file.', 'error')
-            return redirect(url_for('class_management.question_bank'))
+    if not folder_name or not question_year:
+        return _done(False, 'Folder name and year are required.', status=400)
 
+    # Upload allowed only inside existing folders.
+    existing_folder = QuestionBankFolder.query.filter(
+        func.lower(QuestionBankFolder.name) == folder_name.lower()
+    ).first()
+    if not existing_folder:
+        return _done(False, 'Please upload inside an existing folder.', status=400)
+
+    valid_files = [f for f in files if f and f.filename]
+    if not valid_files:
+        return _done(False, 'Please choose at least one PDF file.', status=400)
+    if len(valid_files) > 1:
+        title_as_prefix = True
+
+    saved_paths = []
+    skipped = []
+    try:
         uploaded_count = 0
         for file in valid_files:
             ext = os.path.splitext(file.filename)[1].lower()
             if ext != '.pdf':
-                flash(f'Skipped non-PDF file: {file.filename}', 'warning')
+                skipped.append(file.filename)
                 continue
 
-            safe_name = secure_filename(file.filename)
+            safe_name = secure_filename(file.filename) or 'question.pdf'
             timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
             stored_name = f"{timestamp}_{uuid4().hex}_{safe_name}"
             file_path = os.path.join(QUESTION_BANK_UPLOAD_FOLDER, stored_name)
             file.save(file_path)
+            saved_paths.append(file_path)
 
             file_size = os.path.getsize(file_path) if os.path.exists(file_path) else None
             file_stem = os.path.splitext(safe_name)[0]
-            effective_title = title if len(valid_files) == 1 and title else (f"{title} - {file_stem}" if title else file_stem)
-            from utils.ai.question_bank import infer_course_code, ensure_extracted
+            if title and not title_as_prefix:
+                effective_title = title
+            else:
+                effective_title = f"{title} - {file_stem}" if title else file_stem
+            from utils.ai.question_bank import infer_course_code
             inferred_code = infer_course_code(effective_title, folder_name, file_stem)
 
             entry = QuestionBankFile(
-                subject_name=folder_name,
+                subject_name=existing_folder.name,
                 course_code=inferred_code,
                 question_year=question_year,
                 title=effective_title,
@@ -15376,26 +15399,30 @@ def upload_question_bank_file():
                 uploaded_by_user_id=getattr(current_user, 'id', None),
                 file_kind=file_kind,
             )
+            # Text is extracted lazily on Analyze: ensure_extracted() rolls back the
+            # session first, which would discard these uncommitted rows, and OCR of
+            # several scanned PDFs can outlast the request timeout.
             db.session.add(entry)
-            db.session.flush()
-            try:
-                ensure_extracted(entry)
-            except Exception:
-                pass
             uploaded_count += 1
 
+        if not wants_json:
+            for name in skipped:
+                flash(f'Skipped non-PDF file: {name}', 'warning')
+
         if uploaded_count == 0:
-            flash('No valid PDF files were uploaded.', 'error')
-            return redirect(url_for('class_management.question_bank'))
+            return _done(False, 'No valid PDF files were uploaded.', status=400)
 
         db.session.commit()
-        flash(f'{uploaded_count} PDF file(s) uploaded successfully.', 'success')
+        return _done(True, f'{uploaded_count} PDF file(s) uploaded successfully.', uploaded=uploaded_count)
     except Exception as e:
         db.session.rollback()
+        for path in saved_paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         current_app.logger.error(f"Error uploading question bank PDF: {e}", exc_info=True)
-        flash('Failed to upload question PDF.', 'error')
-
-    return redirect(url_for('class_management.question_bank'))
+        return _done(False, 'Failed to upload question PDF.', status=500)
 
 
 @class_management_bp.route('/question-bank/download/<int:file_id>')

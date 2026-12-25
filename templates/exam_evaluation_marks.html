@@ -1066,6 +1066,8 @@
         
         refreshSerialNumbers();
         updateSortButtonIcon();
+        // Persist the sort state so it survives closing and reopening the page.
+        debounceAutoSave();
     }
 
     function attachStudentSortEvent() {
@@ -1847,6 +1849,10 @@
             })),
             rows: [],
         };
+        if (isStudentIdSorted) {
+            // Rows are saved in sorted order; original_index keeps the unsorted order.
+            data.student_id_sorted = true;
+        }
 
         tbody.querySelectorAll('.marks-row').forEach(row => {
             const codeInput = row.querySelector('.code-input');
@@ -1866,6 +1872,10 @@
                 });
                 rowData.marks[question.label] = questionMarks;
             });
+
+            if (isStudentIdSorted && row.dataset.originalIndex !== undefined) {
+                rowData.original_index = parseInt(row.dataset.originalIndex, 10);
+            }
 
             data.rows.push(rowData);
         });
@@ -2099,7 +2109,16 @@
         }
 
         if (initialData && Array.isArray(initialData.rows) && initialData.rows.length) {
-            initialData.rows.forEach(row => addStudentRow(row));
+            const createdRows = initialData.rows.map(row => addStudentRow(row));
+            if (initialData.student_id_sorted) {
+                // Restore a saved Student ID sort until the scrutinizer unsorts it.
+                createdRows.forEach((tr, index) => {
+                    const saved = parseInt(initialData.rows[index].original_index, 10);
+                    tr.dataset.originalIndex = String(Number.isNaN(saved) ? index : saved);
+                });
+                isStudentIdSorted = true;
+                updateSortButtonIcon();
+            }
         } else {
             addStudentRow({});
         }

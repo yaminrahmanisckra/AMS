@@ -37,11 +37,14 @@
             <div class="card shadow-sm mb-4">
                 <div class="card-header bg-light d-flex justify-content-between align-items-center">
                     <strong>Application Information</strong>
-                    <button class="btn btn-sm btn-outline-primary" type="button" data-bs-toggle="collapse" data-bs-target="#editForm">
-                        <i class="fas fa-pen me-1"></i>Edit
+                    <button class="btn btn-sm btn-outline-primary" type="button" id="candidateEditBtn"
+                            data-bs-toggle="collapse" data-bs-target=".candidate-edit-toggle"
+                            aria-controls="candidateView editForm" aria-expanded="false">
+                        <i class="fas fa-pen me-1"></i><span class="js-edit-label">Edit</span>
                     </button>
                 </div>
-                <div class="card-body">
+                <div class="card-body" id="candidateInfoBody">
+                    <div class="collapse show candidate-edit-toggle" id="candidateView">
                     <div class="row">
                         <div class="col-md-3 text-center mb-3">
                             {% if candidate.photo_path %}
@@ -76,10 +79,10 @@
                             </table>
                         </div>
                     </div>
+                    </div>
 
-                    <!-- Edit form (collapsed) -->
-                    <div class="collapse mt-3" id="editForm">
-                        <hr>
+                    <!-- Edit form: replaces the read-only view while open -->
+                    <div class="collapse candidate-edit-toggle" id="editForm">
                         <form method="POST" enctype="multipart/form-data"
                               action="{{ url_for('admission_exam.candidate_edit', candidate_id=candidate.id) }}">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -122,7 +125,105 @@
                                     <div class="text-danger small mt-1 d-none" id="adminSignatureError"></div>
                                 </div>
                             </div>
-                            <button type="submit" class="btn btn-sm btn-primary mt-3"><i class="fas fa-save me-1"></i>Save Changes</button>
+
+                            {% if show_academic %}
+                            <h6 class="fw-semibold mt-4 mb-2">Academic Qualifications</h6>
+                            <input type="hidden" name="academic_extra_rows_present" value="1">
+                            <div class="table-responsive">
+                                <table class="table table-bordered table-sm align-middle mb-0 small">
+                                    <thead class="table-light">
+                                        <tr>
+                                            <th style="min-width: 140px;">Name of the Examination</th>
+                                            {% for suffix, col_label in academic_col_suffixes %}
+                                            <th>{{ col_label }}</th>
+                                            {% endfor %}
+                                            <th style="width: 40px;"></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="adminAcademicBody">
+                                        {% for prefix, exam_label in academic_exam_rows %}
+                                        <tr>
+                                            <td>
+                                                <strong>{{ exam_label }}</strong>
+                                                {% if prefix == 'other' %}
+                                                <input type="text" class="form-control form-control-sm mt-1"
+                                                       name="other_exam_name" placeholder="Name of examination"
+                                                       value="{{ extra.get('other_exam_name', '') }}">
+                                                {% endif %}
+                                            </td>
+                                            {% for suffix, col_label in academic_col_suffixes %}
+                                            <td>
+                                                <input type="text" class="form-control form-control-sm"
+                                                       name="{{ prefix }}_{{ suffix }}"
+                                                       value="{{ extra.get(prefix ~ '_' ~ suffix, '') }}"
+                                                       aria-label="{{ exam_label }} – {{ col_label }}">
+                                            </td>
+                                            {% endfor %}
+                                            <td></td>
+                                        </tr>
+                                        {% endfor %}
+                                        {% for row in academic_extra_rows %}
+                                        <tr class="academic-extra-row">
+                                            <td>
+                                                <input type="text" class="form-control form-control-sm"
+                                                       name="extra_row_exam_name" placeholder="Name of examination"
+                                                       value="{{ row.exam_name }}" required>
+                                            </td>
+                                            {% for suffix, col_label in academic_col_suffixes %}
+                                            <td>
+                                                <input type="text" class="form-control form-control-sm"
+                                                       name="extra_row_{{ suffix }}" value="{{ row[suffix] }}"
+                                                       aria-label="{{ col_label }}">
+                                            </td>
+                                            {% endfor %}
+                                            <td class="text-center">
+                                                <button type="button" class="btn btn-sm btn-outline-danger academic-row-remove" title="Remove row">&times;</button>
+                                            </td>
+                                        </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                            <button type="button" class="btn btn-sm btn-outline-primary mt-2" id="adminAddAcademicRowBtn">
+                                <i class="fas fa-plus me-1"></i>Add row
+                            </button>
+                            {% endif %}
+
+                            <h6 class="fw-semibold mt-4 mb-2">Payment Details
+                                <span class="text-muted fw-normal small">({{ payment_method_labels.get(candidate.payment_method, candidate.payment_method) }})</span>
+                            </h6>
+                            <div class="row g-2">
+                                {% if candidate.payment_method == 'agrani_bank' %}
+                                <div class="col-md-6">
+                                    <label class="form-label small">Slip / Transaction No.</label>
+                                    <input type="text" class="form-control form-control-sm" name="bank_slip_txn_no"
+                                           value="{{ candidate.bank_slip_txn_no or '' }}" maxlength="80">
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small">Replace Deposit Slip</label>
+                                    <input type="file" class="form-control form-control-sm" name="bank_slip"
+                                           accept=".jpg,.jpeg,.png,image/jpeg,image/png">
+                                </div>
+                                {% else %}
+                                <div class="col-md-6">
+                                    <label class="form-label small">{{ mfs_labels.txn }}</label>
+                                    <input type="text" class="form-control form-control-sm" name="rocket_txn_id"
+                                           value="{{ candidate.rocket_txn_id or '' }}" maxlength="60">
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small">{{ mfs_labels.sender }}</label>
+                                    <input type="text" class="form-control form-control-sm" name="rocket_sender_phone"
+                                           value="{{ candidate.rocket_sender_phone or '' }}" maxlength="30">
+                                </div>
+                                {% endif %}
+                            </div>
+                            <div class="form-text">Payment status is set from the Payment Verification card.</div>
+
+                            <div class="d-flex gap-2 mt-3">
+                                <button type="submit" class="btn btn-sm btn-primary"><i class="fas fa-save me-1"></i>Save Changes</button>
+                                <button type="button" class="btn btn-sm btn-outline-secondary"
+                                        data-bs-toggle="collapse" data-bs-target=".candidate-edit-toggle">Cancel</button>
+                            </div>
                         </form>
                     </div>
                 </div>
@@ -458,6 +559,10 @@
                     <p class="small mb-2">Current status:
                         {% if candidate.application_status == 'selected' %}
                         <span class="badge bg-primary">Selected</span>
+                        {% elif candidate.application_status == 'viva' %}
+                        <span class="badge bg-warning text-dark">Nominated for Viva</span>
+                        {% elif candidate.application_status == 'waiting' %}
+                        <span class="badge bg-secondary-subtle text-dark border">Waiting List</span>
                         {% elif candidate.application_status == 'eligible' %}
                         <span class="badge bg-info text-dark">Eligible</span>
                         {% elif candidate.application_status == 'rejected' %}
@@ -466,6 +571,7 @@
                         <span class="badge bg-light text-dark border">Submitted</span>
                         {% endif %}
                     </p>
+                    <p class="small text-muted mb-2">Adding the candidate to a viva, waiting or final list changes this status automatically.</p>
                     <form method="POST" action="{{ url_for('admission_exam.candidate_select', candidate_id=candidate.id) }}" class="d-flex flex-wrap gap-2">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" name="status" value="eligible" class="btn btn-sm btn-info">Mark Eligible</button>
@@ -545,6 +651,41 @@
         }
         input.addEventListener('input', syncDeleteBtn);
         syncDeleteBtn();
+    }
+
+    // Edit mode: the form replaces the read-only view, so it opens where the admin is looking.
+    var editPanel = document.getElementById('editForm');
+    var editBtn = document.getElementById('candidateEditBtn');
+    if (editPanel && editBtn) {
+        var label = editBtn.querySelector('.js-edit-label');
+        editPanel.addEventListener('shown.bs.collapse', function () {
+            if (label) label.textContent = 'Close';
+            editBtn.closest('.card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+            var first = editPanel.querySelector('input[type="text"]');
+            if (first) first.focus({ preventScroll: true });
+        });
+        editPanel.addEventListener('hidden.bs.collapse', function () {
+            if (label) label.textContent = 'Edit';
+        });
+    }
+
+    var academicBody = document.getElementById('adminAcademicBody');
+    var addAcademicBtn = document.getElementById('adminAddAcademicRowBtn');
+    var academicColSuffixes = {{ academic_col_suffixes|list|tojson }};
+    function esc(v) { return String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+    if (academicBody && addAcademicBtn) {
+        addAcademicBtn.addEventListener('click', function () {
+            var cells = '<td><input type="text" class="form-control form-control-sm" name="extra_row_exam_name" placeholder="Name of examination" required></td>';
+            academicColSuffixes.forEach(function (pair) {
+                cells += '<td><input type="text" class="form-control form-control-sm" name="extra_row_' + esc(pair[0]) + '" aria-label="' + esc(pair[1]) + '"></td>';
+            });
+            cells += '<td class="text-center"><button type="button" class="btn btn-sm btn-outline-danger academic-row-remove" title="Remove row">&times;</button></td>';
+            academicBody.insertAdjacentHTML('beforeend', '<tr class="academic-extra-row">' + cells + '</tr>');
+        });
+        academicBody.addEventListener('click', function (e) {
+            var btn = e.target.closest('.academic-row-remove');
+            if (btn) btn.closest('tr').remove();
+        });
     }
 
     var BANGLA_KEEP = /[^\u0980-\u09FF\u200C\u200D\s.\-·]/g;

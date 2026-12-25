@@ -7,7 +7,21 @@
 <div class="container mt-4 lcdp-page">
   {% include 'blcdp/_back.html' %}
   <h1 class="h3">{{ assignment.task.title }}</h1>
+  {% if answer_guide %}
+    <p class="mb-2">
+      <span class="badge text-bg-primary">{{ answer_guide.name }}</span>
+      {% if answer_guide.bloom %}<span class="badge text-bg-secondary">Bloom: {{ answer_guide.bloom }}</span>{% endif %}
+    </p>
+  {% endif %}
   <p>{{ assignment.task.instructions }}</p>
+  {% if answer_guide %}
+    <details class="card mb-3"><summary class="card-header">What a good answer contains (Answer Guideline {{ answer_guide.section }})</summary>
+      <div class="card-body small">
+        <ol class="mb-2">{% for title, good in answer_guide.checklist %}<li><strong>{{ title }}:</strong> {{ good }}</li>{% endfor %}</ol>
+        <ul class="mb-0 text-muted">{% for rule in answer_guide.rules %}<li>{{ rule }}</li>{% endfor %}</ul>
+      </div>
+    </details>
+  {% endif %}
   {% if task_resources %}<div class="card mb-3"><div class="card-body"><h2 class="h5">Reading & practice resources</h2><ul class="mb-0">{% for resource in task_resources %}<li>{% if resource.url %}<a href="{{ resource.url }}" target="_blank" rel="noopener noreferrer">{{ resource.title }}</a>{% else %}{{ resource.title }}{% if resource.search_query %} — Suggested search: {{ resource.search_query }}{% endif %}{% endif %}</li>{% endfor %}</ul></div></div>{% endif %}
   <dl class="row">
     <dt class="col-sm-3">Status</dt>
@@ -53,15 +67,42 @@
     {% endif %}
   {% endif %}
 
-  {% if assignment.status != 'approved' %}
-    <h2 class="h5 mt-4">Submit work</h2>
+  {% if tutor_messages %}
+    <div class="card mt-4" id="tutor-log"><div class="card-body">
+      <h2 class="h6"><i class="fas fa-chalkboard-teacher me-1" aria-hidden="true"></i>AI tutor</h2>
+      {% for message in tutor_messages %}
+        {% if message.role == 'ai' %}
+          <div class="border-start border-3 ps-3 mb-3" style="border-color:var(--lcdp-accent)!important">
+            <div class="small text-muted">{{ 'Hint' if message.kind == 'hint' else 'Draft check' }} · {{ message.created_at.strftime('%d %b %H:%M') }}</div>
+            <div style="white-space:pre-line">{{ message.content }}</div>
+          </div>
+        {% endif %}
+      {% endfor %}
+    </div></div>
+  {% endif %}
+
+  {% if assignment.student_user_id == current_user.id and assignment.status in ('assigned', 'in_progress', 'revision_required') %}
+    <h2 class="h5 mt-4" id="tutor">{% if is_check_task %}Your mastery check{% else %}Your work{% endif %}</h2>
+    {% if is_check_task %}<p class="small text-muted">This short check shows the skill carries over to a new kind of problem. Passing it closes this area.</p>{% endif %}
     <form method="post" action="{{ url_for('blcdp.submit_task', assignment_id=assignment.id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <textarea class="form-control mb-3" name="text_content" rows="10" maxlength="50000" required>{% if submission and submission.versions %}{{ submission.versions[-1].text_content }}{% endif %}</textarea>
-      <button class="btn btn-primary" type="submit">
-        {% if submission %}Submit revision{% else %}Submit work{% endif %}
-      </button>
+      <label class="visually-hidden" for="task_text">Your answer</label>
+      <textarea class="form-control mb-2" id="task_text" name="text_content" rows="10" maxlength="50000">{{ draft_text }}</textarea>
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <button class="btn btn-outline-secondary" type="submit" formaction="{{ url_for('blcdp.task_tutor', assignment_id=assignment.id, kind='hint') }}" {{ 'disabled' if tutor_usage.hint >= tutor_limits.hint }}>
+          <i class="fas fa-lightbulb me-1" aria-hidden="true"></i>Give me a hint ({{ tutor_limits.hint - tutor_usage.hint }} left)
+        </button>
+        <button class="btn btn-outline-secondary" type="submit" formaction="{{ url_for('blcdp.task_tutor', assignment_id=assignment.id, kind='check') }}" {{ 'disabled' if tutor_usage.check >= tutor_limits.check }}>
+          <i class="fas fa-spell-check me-1" aria-hidden="true"></i>Check my draft ({{ tutor_limits.check - tutor_usage.check }} left)
+        </button>
+        <button class="btn btn-primary ms-auto" type="submit">
+          {% if submission %}Submit revision{% else %}Submit work{% endif %}
+        </button>
+      </div>
+      <p class="small text-muted mt-2">The tutor guides you with questions and feedback; it will not write the answer for you. Your draft is kept when you ask.</p>
     </form>
+  {% elif assignment.student_user_id == current_user.id and assignment.status == 'submitted' %}
+    <div class="alert alert-info mt-4">Submitted. AI is reviewing your work; feedback and your next step will appear on My journey.</div>
   {% endif %}
 </div>
 {% endblock %}

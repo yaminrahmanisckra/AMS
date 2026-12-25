@@ -51,6 +51,13 @@ class AdmissionCycle(db.Model):
     exam_date = db.Column(db.String(120), nullable=True)   # shown on admit card
     exam_venue = db.Column(db.String(200), nullable=True)  # shown on admit card
     chairman_signature_path = db.Column(db.String(255), nullable=True)  # image for admit card
+    # QR-coded answer scripts: marks are entered by code; rolls stay hidden
+    # until the chairman reveals them.
+    coding_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    # Roll bubbles (OMR) on Part 1 of the covers, read by the phone camera.
+    coding_omr_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    rolls_revealed_at = db.Column(db.DateTime, nullable=True)
+    rolls_revealed_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
     created_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -204,6 +211,26 @@ class AdmissionCommitteeMember(db.Model):
     cycle_id = db.Column(db.Integer, db.ForeignKey('admission_cycle.id'), nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     position = db.Column(db.String(30), nullable=False, default='member')  # chairman / member / officer
+    # Answer-script coding duties, comma-separated: invigilator (links code to
+    # roll) and/or examiner (marks by code). NULL = no coding duty.
+    coding_duty = db.Column(db.String(20), nullable=True)
+
+    CODING_DUTIES = ('invigilator', 'examiner')
+
+    @property
+    def coding_duties(self):
+        raw = (self.coding_duty or '').split(',')
+        return [d for d in self.CODING_DUTIES if d in {p.strip() for p in raw}]
+
+    def has_coding_duty(self, duty):
+        return duty in self.coding_duties
+
+    @classmethod
+    def pack_coding_duties(cls, values):
+        """Valid duties from a form list, in a fixed order; None when empty."""
+        chosen = {str(v or '').strip() for v in values or []}
+        duties = [d for d in cls.CODING_DUTIES if d in chosen]
+        return ','.join(duties) or None
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     user = db.relationship('User', backref=db.backref('admission_committee_memberships', lazy='dynamic'))
@@ -474,3 +501,44 @@ class AdmissionNoticeRecipient(db.Model):
 
     def __repr__(self):
         return f"<AdmissionNoticeRecipient notice={self.notice_id} cand={self.candidate_id}>"
+
+
+class AdmissionScriptCode(db.Model):
+    """Secret link between the code printed on an answer-script cover and its candidate."""
+    __tablename__ = 'admission_script_code'
+    id = db.Column(db.Integer, primary_key=True)
+    cycle_id = db.Column(db.Integer, db.ForeignKey('admission_cycle.id'), nullable=False, index=True)
+    code = db.Column(db.String(16), unique=True, nullable=False, index=True)
+    candidate_id = db.Column(db.Integer, db.ForeignKey('admission_candidate.id'), nullable=True)
+    linked_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    linked_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    cycle = db.relationship(
+        'AdmissionCycle',
+        backref=db.backref('script_codes', lazy='dynamic', cascade='all, delete-orphan'),
+    )
+    candidate = db.relationship('AdmissionCandidate')
+
+    __table_args__ = (
+        db.UniqueConstraint('cycle_id', 'candidate_id', name='uq_admission_script_code_candidate'),
+    )
+
+
+class AdmissionWrittenSheet(db.Model):
+    """Written-exam marks entered by code (one sheet per cycle).
+
+    ``marks_data`` follows ExamPaperEvaluation.marks_data: ``questions`` with
+    parts and allocated marks, and ``rows`` keyed by code only (never a roll).
+    """
+    __tablename__ = 'admission_written_sheet'
+    id = db.Column(db.Integer, primary_key=True)
+    cycle_id = db.Column(db.Integer, db.ForeignKey('admission_cycle.id'), nullable=False, unique=True)
+    marks_data = db.Column(db.Text, nullable=True)
+    updated_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    cycle = db.relationship(
+        'AdmissionCycle',
+        backref=db.backref('written_sheet', uselist=False, cascade='all, delete-orphan'),
+    )

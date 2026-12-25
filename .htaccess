@@ -17,7 +17,9 @@ SetEnv CSRF_ENABLED True
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
-    Header always set Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    # camera=(self): only this site's own pages may use the camera (QR scan of
+    # coded answer scripts); other sites embedding it still get no camera.
+    Header always set Permissions-Policy "camera=(self), microphone=(), geolocation=()"
 </IfModule>
 
 # CONF-01: if Passenger is down or misses a path, Apache/LiteSpeed must not

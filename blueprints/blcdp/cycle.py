@@ -65,6 +65,12 @@ STATUS_LABELS = {
 MASTERY_THRESHOLD = 0.67
 MAX_PLAN_TASKS = 12
 MAX_FOLLOWUPS_PER_COMPETENCY = 3
+# AI decisions apply on their own; these send a share of them to the teacher.
+SAMPLE_RATE = 0.10
+BORDERLINE_MARGIN = 0.08
+HINT_LIMIT = 5
+DRAFT_CHECK_LIMIT = 3
+CHECK_PREFIX = 'check-'
 DIFFICULTY_RANK = {'foundation': 0, 'developing': 1, 'advanced': 2}
 
 # (severity, lowest ratio included, minimum tasks, maximum tasks, starting difficulty)
@@ -89,12 +95,13 @@ def severity_for_ratio(ratio):
     return (chosen[0], chosen[2], chosen[3], chosen[4])
 
 
-def allocate_plan_budget(priorities, cap=MAX_PLAN_TASKS):
+def allocate_plan_budget(priorities, cap=MAX_PLAN_TASKS, core_codes=()):
     """Turn profile priorities into per-competency task ranges within ``cap`` tasks.
 
     Weaker competencies come first and keep their tasks; when the total is over
     the cap, the least severe competencies give up extra tasks first, then are
-    dropped entirely.
+    dropped entirely. Among equally weak competencies, the level's core skills
+    (``core_codes``) come first, so they are the last to be dropped.
     """
     allocation = []
     for item in priorities:
@@ -116,6 +123,7 @@ def allocate_plan_budget(priorities, cap=MAX_PLAN_TASKS):
         })
     allocation.sort(key=lambda row: (
         SEVERITY_ORDER[row['severity']],
+        row['subcompetency_code'] not in core_codes,
         row['completion_ratio'] if row['completion_ratio'] is not None else 1.0,
     ))
     while sum(row['max_tasks'] for row in allocation) > cap:
@@ -131,6 +139,20 @@ def _text(value, field, limit):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f'AI returned an empty {field}.')
     return value.strip()[:limit]
+
+
+def _guideline_fields(task):
+    """Optional Answer Guideline fields of an AI task; unknown values are dropped."""
+    from . import guideline
+
+    bloom = task.get('bloom_level')
+    structure = task.get('answer_structure')
+    verb = task.get('action_verb')
+    return {
+        'bloom_level': bloom if bloom in guideline.BLOOM_ORDER else None,
+        'answer_structure': structure if structure in guideline.STRUCTURES else None,
+        'action_verb': verb.strip()[:40] if isinstance(verb, str) and verb.strip() else None,
+    }
 
 
 def validate_ai_plan(payload, allocation, resource_validator):
@@ -165,6 +187,7 @@ def validate_ai_plan(payload, allocation, resource_validator):
             'estimated_minutes': minutes,
             'reason': _text(task.get('reason'), 'task rationale', 1000),
             'resources': resource_validator(task.get('resources', [])),
+            **_guideline_fields(task),
         })
     for code, row in ranges.items():
         count = len(grouped[code])
@@ -264,6 +287,30 @@ def skip_locked_entries(plan, subcompetency_id):
             entry.status = 'skipped'
 
 
+def is_check_task(task):
+    return (task.code or '').startswith(CHECK_PREFIX)
+
+
+def flag_reason_for(confidence, ratio, rng=None):
+    """Why a teacher should look at an AI task decision, or None."""
+    import random
+
+    if confidence == 'low':
+        return 'low_confidence'
+    if ratio is not None and abs(ratio - MASTERY_THRESHOLD) <= BORDERLINE_MARGIN:
+        return 'borderline'
+    if (rng or random.random)() < SAMPLE_RATE:
+        return 'sample'
+    return None
+
+
+def score_ratio(scores, maxima):
+    total = sum(maxima.get(code, 0) for code in scores)
+    if not total:
+        return None
+    return sum(float(value) for value in scores.values()) / total
+
+
 def followup_count(plan, subcompetency_id):
     return sum(
         1 for entry in entries_by_competency(plan).get(subcompetency_id, [])
@@ -280,6 +327,7 @@ def competency_progress(plan):
         open_count = 0
         locked = 0
         met = False
+        passed_practice = False
         for entry in entries:
             if entry.status == 'skipped':
                 continue
@@ -287,10 +335,10 @@ def competency_progress(plan):
             completed = entry.status == 'completed' or (assignment is not None and assignment.status == 'completed')
             if completed:
                 done += 1
-                if entry.mastery_status == 'mastered' or entry.mastery_status is None:
-                    met = True
-                elif entry.mastery_status == 'more_practice':
-                    met = False
+                # 'mastered' closes the area (a passed mastery check, or a pre-v2 task);
+                # 'passed_practice' still needs its mastery check.
+                met = entry.mastery_status in ('mastered', None)
+                passed_practice = entry.mastery_status == 'passed_practice'
             elif entry.status == 'locked':
                 locked += 1
             elif entry.status in ('assigned', 'in_progress') or assignment is not None:
@@ -303,6 +351,7 @@ def competency_progress(plan):
             'total': total,
             'done': done,
             'met': met,
+            'passed_practice': passed_practice and not met,
             'open': open_count,
             'locked': locked,
             'needs_teacher': not met and open_count == 0 and locked == 0,
@@ -405,7 +454,10 @@ def _pending_task_reviews(plan):
     version_ids = [version.id for version in versions] or [-1]
     evaluations = BLCDPEvaluation.query.filter(
         BLCDPEvaluation.submission_version_id.in_(version_ids),
-        BLCDPEvaluation.status == 'provisional',
+        or_(
+            BLCDPEvaluation.status == 'provisional',
+            (BLCDPEvaluation.flag_reason.isnot(None)) & (BLCDPEvaluation.reviewed_at.is_(None)),
+        ),
     ).order_by(BLCDPEvaluation.id.asc()).all()
     jobs = BLCDPEvaluationJob.query.filter(
         BLCDPEvaluationJob.submission_version_id.in_(version_ids),

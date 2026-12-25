@@ -398,6 +398,36 @@ def _get_continuous_assessment_from_class_student(class_student):
         return _round_result_mark(min(pg_out, (assessment_total / ug_out) * pg_out))
     return None
 
+def _get_combined_sessional_marks(class_session, student_public_id):
+    """Sessional Report/Viva for one student, combined across split partner sessions.
+
+    Matches what the Class Management Assessment page shows. Returns None when
+    the student is not in any related session.
+    """
+    if not class_session:
+        return None
+    from flask import g
+    cache = getattr(g, '_rm_sessional_cache', None)
+    if cache is None:
+        cache = {}
+        g._rm_sessional_cache = cache
+    value_map = cache.get(class_session.id)
+    if value_map is None:
+        value_map = {}
+        try:
+            from blueprints.class_management.routes import _build_combined_sessional_values
+            raw_map, _absent = _build_combined_sessional_values(class_session)
+            value_map = {
+                _normalize_student_public_id(key): values
+                for key, values in (raw_map or {}).items()
+            }
+        except Exception as exc:
+            current_app.logger.debug(
+                f'Could not combine sessional marks for session {class_session.id}: {exc}'
+            )
+        cache[class_session.id] = value_map
+    return value_map.get(_normalize_student_public_id(student_public_id))
+
 def _populate_class_management_marks(mark, student, selected_subject, result_session, refresh=False):
     """
     Populate attendance and continuous assessment from Class Management.
@@ -441,6 +471,38 @@ def _populate_class_management_marks(mark, student, selected_subject, result_ses
         ca_marks = _get_continuous_assessment_from_class_student(class_student)
         if ca_marks is not None:
             mark.continuous_assessment = ca_marks
+            updated = True
+
+    # Sessional courses keep Report and Viva marks in the Class Management assessment.
+    if selected_subject.subject_type == 'Sessional':
+        sessional_updated = False
+        combined = _get_combined_sessional_marks(class_session, student.student_id)
+        if combined is None and class_student:
+            combined = {
+                'sessional_report': class_student.sessional_report,
+                'sessional_viva': class_student.sessional_viva,
+            }
+        for field in ('sessional_report', 'sessional_viva'):
+            if combined is None:
+                break
+            source = combined.get(field)
+            if source is None:
+                # A refresh clears a mark the Assessment no longer has.
+                if refresh and getattr(mark, field, None) is not None:
+                    setattr(mark, field, None)
+                    sessional_updated = True
+                continue
+            if not (refresh or getattr(mark, field, None) is None):
+                continue
+            value = float(source)
+            if getattr(mark, field, None) != value:
+                setattr(mark, field, value)
+                sessional_updated = True
+        if sessional_updated:
+            mark.total_marks = _calculate_total_marks_for_subject(mark, selected_subject)
+            mark.grade_point, mark.grade_letter = calculate_grade(
+                mark.total_marks, is_retake=bool(getattr(mark, 'is_retake', False))
+            )
             updated = True
 
     if updated and selected_subject.subject_type in theory_types:
@@ -2068,29 +2130,9 @@ def refresh_marks(session_id):
                             mark, student, selected_subject, session, refresh=True
                         )
                     elif selected_subject.subject_type == 'Sessional':
-                        class_student, _class_session = _find_class_student_for_result(
-                            student.student_id,
-                            selected_subject.code,
-                            session_name=session.name,
-                            year=session.year,
-                            term=session.term,
-                            window_id=getattr(session, 'window_id', None),
+                        _populate_class_management_marks(
+                            mark, student, selected_subject, session, refresh=True
                         )
-                        if class_student:
-                            if class_student.sessional_report is not None:
-                                mark.sessional_report = float(class_student.sessional_report)
-                            else:
-                                mark.sessional_report = None
-                            if class_student.sessional_viva is not None:
-                                mark.sessional_viva = float(class_student.sessional_viva)
-                            else:
-                                mark.sessional_viva = None
-                        if not mark.attendance_manual:
-                            attendance_marks = _get_attendance_marks_for_student(
-                                _class_session, student.student_id
-                            )
-                            if attendance_marks is not None:
-                                mark.attendance = attendance_marks
                     else:
                         _populate_class_management_marks(
                             mark, student, selected_subject, session, refresh=True

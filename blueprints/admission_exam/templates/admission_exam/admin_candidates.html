@@ -24,29 +24,38 @@
                     <i class="fas fa-download me-1"></i>Export
                 </button>
                 <ul class="dropdown-menu dropdown-menu-end">
+                    <li><h6 class="dropdown-header">
+                        {% if payment or status or search or merit %}Current filter · {{ candidates|length }} candidate(s){% else %}All candidates · {{ candidates|length }}{% endif %}
+                    </h6></li>
+                    <li>
+                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates_list_pdf', cycle_id=cycle.id, payment=payment, status=status, search=search, merit=merit or None) }}">
+                            <i class="fas fa-file-pdf me-2 text-danger"></i>Candidates PDF (IDs, roll, payment, status, marks)
+                        </a>
+                    </li>
+                    <li>
+                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates', cycle_id=cycle.id, payment=payment, status=status, search=search, merit=merit or None) }}">
+                            <i class="fas fa-file-excel me-2 text-success"></i>Candidates Excel (all details)
+                        </a>
+                    </li>
+                    <li><hr class="dropdown-divider"></li>
                     <li>
                         <a class="dropdown-item" href="{{ url_for('admission_exam.export_application_forms_zip', cycle_id=cycle.id) }}">
                             <i class="fas fa-file-archive me-2 text-primary"></i>All Forms ZIP
                         </a>
                     </li>
                     <li>
-                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_admit_cards_pdf', cycle_id=cycle.id, payment=payment, status=status, search=search) }}">
+                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_admit_cards_pdf', cycle_id=cycle.id, payment=payment, status=status, search=search, merit=merit or None) }}">
                             <i class="fas fa-id-card me-2 text-success"></i>Admit Cards PDF
                         </a>
                     </li>
                     <li><hr class="dropdown-divider"></li>
                     <li>
-                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates', cycle_id=cycle.id, payment=payment, status=status, search=search) }}">
-                            <i class="fas fa-file-excel me-2 text-success"></i>Candidates Excel
-                        </a>
-                    </li>
-                    <li>
-                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates_marks_xlsx', cycle_id=cycle.id, payment=payment, status=status, search=search) }}">
+                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates_marks_xlsx', cycle_id=cycle.id, payment=payment, status=status, search=search, merit=merit or None) }}">
                             <i class="fas fa-file-excel me-2 text-success"></i>Marks Excel
                         </a>
                     </li>
                     <li>
-                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates_marks_pdf', cycle_id=cycle.id, payment=payment, status=status, search=search) }}">
+                        <a class="dropdown-item" href="{{ url_for('admission_exam.export_candidates_marks_pdf', cycle_id=cycle.id, payment=payment, status=status, search=search, merit=merit or None) }}">
                             <i class="fas fa-file-pdf me-2 text-danger"></i>Marks PDF
                         </a>
                     </li>
@@ -83,8 +92,26 @@
                     <option value="">All</option>
                     <option value="submitted" {% if status == 'submitted' %}selected{% endif %}>Submitted</option>
                     <option value="eligible" {% if status == 'eligible' %}selected{% endif %}>Eligible</option>
+                    <option value="viva" {% if status == 'viva' %}selected{% endif %}>Nominated for Viva</option>
+                    <option value="waiting" {% if status == 'waiting' %}selected{% endif %}>Waiting List</option>
                     <option value="selected" {% if status == 'selected' %}selected{% endif %}>Selected</option>
                     <option value="rejected" {% if status == 'rejected' %}selected{% endif %}>Rejected</option>
+                </select>
+            </div>
+            <div class="adm-cand-field">
+                <label class="form-label">On list</label>
+                <select class="form-select form-select-sm" name="merit">
+                    <option value="">Any</option>
+                    <option value="viva" {% if merit == 'viva' %}selected{% endif %}>Viva list (eligible for viva)</option>
+                    <option value="final" {% if merit == 'final' %}selected{% endif %}>Final merit list</option>
+                    <option value="waiting" {% if merit == 'waiting' %}selected{% endif %}>Waiting lists</option>
+                    {% if waiting_lists|length > 3 %}
+                    <optgroup label="One list">
+                        {% for wl in waiting_lists %}
+                        <option value="{{ wl.id }}" {% if merit == wl.id|string %}selected{% endif %}>{{ wl.kind_label }} — {{ wl.name }}</option>
+                        {% endfor %}
+                    </optgroup>
+                    {% endif %}
                 </select>
             </div>
             <div class="adm-cand-field adm-cand-field-action">
@@ -95,6 +122,14 @@
             </div>
         </div>
     </form>
+
+    {% if merit == 'viva' %}
+    <div class="alert alert-info py-2 small">
+        <i class="fas fa-microphone me-1"></i>
+        Showing {{ candidates|length }} candidate(s) on the viva list, in roll order. Type viva marks below: they save automatically.
+        <a href="{{ url_for('admission_exam.candidates_list', cycle_id=cycle.id) }}" class="ms-2">Show all</a>
+    </div>
+    {% endif %}
 
     {% if waiting_lists %}
     <details class="adm-cand-panel adm-cand-tools">
@@ -109,6 +144,7 @@
             <input type="hidden" name="payment" value="{{ payment }}">
             <input type="hidden" name="status" value="{{ status }}">
             <input type="hidden" name="search" value="{{ search }}">
+            <input type="hidden" name="merit" value="{{ merit }}">
             <div class="adm-cand-field">
                 <label class="form-label">Target list</label>
                 <select class="form-select form-select-sm" name="waiting_list_id" required>
@@ -168,6 +204,7 @@
         <input type="hidden" name="payment" value="{{ payment }}">
         <input type="hidden" name="status" value="{{ status }}">
         <input type="hidden" name="search" value="{{ search }}">
+        <input type="hidden" name="merit" value="{{ merit }}">
     </form>
 
     <div class="adm-cand-panel adm-cand-table-wrap">
@@ -254,6 +291,7 @@
             </div>
             <div class="adm-cand-toolbar-right">
                 <span class="adm-cand-marks-hint d-none d-md-inline">Written + Viva auto-fills Total</span>
+                {% if candidates %}<span class="small" id="markSaveStatus" aria-live="polite">Marks save automatically</span>{% endif %}
                 {% if candidates %}
                 <button type="submit" form="marksForm" class="btn btn-sm btn-primary">
                     <i class="fas fa-save me-1"></i>Save marks
@@ -323,6 +361,10 @@
                         <td>
                             {% if c.application_status == 'selected' %}
                             <span class="badge rounded-pill text-bg-primary">Selected</span>
+                            {% elif c.application_status == 'viva' %}
+                            <span class="badge rounded-pill text-bg-warning">Viva</span>
+                            {% elif c.application_status == 'waiting' %}
+                            <span class="badge rounded-pill text-bg-light border">Waiting</span>
                             {% elif c.application_status == 'eligible' %}
                             <span class="badge rounded-pill text-bg-info">Eligible</span>
                             {% elif c.application_status == 'rejected' %}
@@ -337,6 +379,8 @@
                             <input type="number" step="0.01" class="form-control form-control-sm mark-input mark-written"
                                    form="marksForm" name="written_{{ c.id }}" data-cid="{{ c.id }}"
                                    value="{% if c.written_marks is not none %}{{ c.written_marks }}{% endif %}"
+                                   {% if written_locked %}readonly tabindex="-1"
+                                   title="Written marks come from the coded marks sheet after the chairman reveals the rolls"{% endif %}
                                    placeholder="—">
                         </td>
                         <td class="adm-cand-mark-col">
@@ -369,7 +413,7 @@
 
         {% if candidates %}
         <div class="adm-cand-footer">
-            <span class="adm-cand-hint mb-0">Marks save only the rows shown under the current filter.</span>
+            <span class="adm-cand-hint mb-0">Marks save automatically as you type. Save marks also saves every row shown.</span>
             <button type="submit" form="marksForm" class="btn btn-sm btn-primary">
                 <i class="fas fa-save me-1"></i>Save marks
             </button>
@@ -431,13 +475,122 @@
         total.value = String(Math.round((w + v) * 100) / 100);
     }
 
+    // ---- Autosave: changed rows are sent about 1 second after typing stops.
+    var AUTOSAVE_URL = {{ url_for('admission_exam.candidates_marks_autosave', cycle_id=cycle.id)|tojson }};
+    var saveStatus = document.getElementById('markSaveStatus');
+    var dirty = {};        // candidate id -> true
+    var saveTimer = null;
+    var inFlight = false;
+
+    function setStatus(text, cls) {
+        if (!saveStatus) return;
+        saveStatus.textContent = text;
+        saveStatus.className = 'small ' + (cls || '');
+    }
+
+    function field(cid, kind) {
+        return document.querySelector('.mark-' + kind + '[data-cid="' + cid + '"]');
+    }
+
+    function rowPayload(cid) {
+        var row = { id: Number(cid) };
+        ['written', 'viva', 'total'].forEach(function (kind) {
+            var el = field(cid, kind);
+            // A read-only written box is never sent, so it cannot overwrite revealed marks.
+            if (el && !el.readOnly) row[kind] = (el.value || '').trim();
+        });
+        return row;
+    }
+
+    function scheduleSave(cid) {
+        dirty[cid] = true;
+        setStatus('Unsaved changes…', 'text-warning');
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(flush, 1000);
+    }
+
+    function flush() {
+        var ids = Object.keys(dirty);
+        if (!ids.length || inFlight) return;
+        dirty = {};
+        inFlight = true;
+        setStatus('Saving…', 'text-muted');
+        fetch(AUTOSAVE_URL, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rows: ids.map(rowPayload) }),
+        }).then(function (resp) {
+            return resp.json().catch(function () { return { ok: false }; }).then(function (data) {
+                return { status: resp.status, data: data };
+            });
+        }).then(function (res) {
+            var data = res.data || {};
+            (data.errors || []).forEach(function (cid) {
+                ['written', 'viva', 'total'].forEach(function (kind) {
+                    var el = field(cid, kind);
+                    if (el) el.classList.add('is-invalid');
+                });
+            });
+            Object.keys(data.saved || {}).forEach(function (cid) {
+                var saved = data.saved[cid];
+                ['written', 'viva', 'total'].forEach(function (kind) {
+                    var el = field(cid, kind);
+                    if (!el) return;
+                    el.classList.remove('is-invalid');
+                    // Show the total the server worked out, unless the user is still typing there.
+                    if (kind === 'total' && document.activeElement !== el && !dirty[cid]) {
+                        el.value = saved.total === null || saved.total === undefined ? '' : String(saved.total);
+                    }
+                });
+            });
+            if (res.status === 200 && data.ok) {
+                setStatus('All changes saved ✓', 'text-success');
+            } else {
+                setStatus(data.message || 'Some marks were not saved.', 'text-danger');
+            }
+        }).catch(function () {
+            ids.forEach(function (cid) { dirty[cid] = true; });
+            setStatus('Not saved: no connection. Retrying…', 'text-danger');
+        }).then(function () {
+            inFlight = false;
+            if (Object.keys(dirty).length) {
+                clearTimeout(saveTimer);
+                saveTimer = setTimeout(flush, 3000);
+            }
+        });
+    }
+
     document.querySelectorAll('.mark-written, .mark-viva').forEach(function (el) {
-        el.addEventListener('input', function () { maybeAutoTotal(el.dataset.cid); });
+        el.addEventListener('input', function () {
+            maybeAutoTotal(el.dataset.cid);
+            scheduleSave(el.dataset.cid);
+        });
     });
     document.querySelectorAll('.mark-total').forEach(function (el) {
         el.addEventListener('input', function () {
             el.dataset.manual = (el.value || '').trim() ? '1' : '0';
+            scheduleSave(el.dataset.cid);
         });
+    });
+    document.querySelectorAll('.mark-input').forEach(function (el) {
+        el.addEventListener('blur', function () {
+            if (dirty[el.dataset.cid]) { clearTimeout(saveTimer); flush(); }
+        });
+        // Enter moves down to the same column in the next row, for quick viva entry.
+        el.addEventListener('keydown', function (ev) {
+            if (ev.key !== 'Enter') return;
+            ev.preventDefault();
+            var kind = ['written', 'viva', 'total'].filter(function (k) { return el.classList.contains('mark-' + k); })[0];
+            var all = Array.prototype.slice.call(document.querySelectorAll('.mark-' + kind));
+            var next = all[all.indexOf(el) + 1];
+            if (next) { next.focus(); next.select(); }
+        });
+    });
+    var marksForm = document.getElementById('marksForm');
+    if (marksForm) marksForm.addEventListener('submit', function () { dirty = {}; clearTimeout(saveTimer); });
+    window.addEventListener('beforeunload', function (ev) {
+        if (Object.keys(dirty).length || inFlight) { ev.preventDefault(); ev.returnValue = ''; }
     });
 
     var sendNoticeBtn = document.getElementById('bulkSendNoticeBtn');

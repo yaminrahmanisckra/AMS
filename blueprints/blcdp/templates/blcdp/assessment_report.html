@@ -36,6 +36,28 @@
     </div>
   {% endif %}
 
+  {% if bands and bands.overall is not none %}
+    {% set overall_label = describe_band(bands.overall) %}
+    <div class="card mb-3 border-primary">
+      <div class="card-body d-flex flex-wrap align-items-center gap-4">
+        <div class="text-center">
+          <div class="small text-muted">Overall band</div>
+          <div class="display-5 fw-bold text-primary">{{ '%.1f' | format(bands.overall) }}</div>
+          <div class="small">out of 9</div>
+        </div>
+        <div class="flex-grow-1">
+          <div class="fw-semibold">{{ overall_label[0] }}{% if report_stage %} · {{ report_stage.name }}{% endif %}</div>
+          <div class="text-muted">{{ overall_label[1] }}</div>
+          <div class="small text-muted mt-1">Bands compare students at the same level only. Core skills count double in the overall band.</div>
+        </div>
+        <div class="d-flex flex-column gap-2">
+          <a class="btn btn-sm btn-primary" href="{{ url_for('blcdp.attempt_report_pdf', attempt_id=attempt.id) }}"><i class="fas fa-file-pdf me-1"></i>Download test report (PDF)</a>
+          {% if attempt.student_user_id == current_user.id %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.my_progress_pdf') }}"><i class="fas fa-chart-line me-1"></i>Progress report (PDF)</a>{% endif %}
+        </div>
+      </div>
+    </div>
+  {% endif %}
+
   {% if profile %}
     <div class="alert alert-secondary">{{ profile.measurement_notes }}</div>
   {% endif %}
@@ -47,6 +69,8 @@
         {% for subcompetency in domain.subcompetencies %}
           <div class="border-top pt-2 mt-2">
             <strong>{{ subcompetency.subcompetency_name }}</strong>
+            {% set skill_band = band_by_code.get(subcompetency.subcompetency_code) %}
+            {% if skill_band %}<span class="badge text-bg-primary ms-1">Band {{ '%.1f' | format(skill_band.band) }} · {{ skill_band.label }}</span>{% endif %}
             <div>
               {{ subcompetency.level | replace('_', ' ') | title }}
               {% if subcompetency.completion_ratio is not none %}

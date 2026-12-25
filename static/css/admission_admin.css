@@ -104,13 +104,13 @@
 
 @media (min-width: 768px) {
   .adm-stat-row {
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
   }
 }
 
-@media (min-width: 992px) {
+@media (min-width: 1200px) {
   .adm-stat-row {
-    grid-template-columns: repeat(6, 1fr);
+    grid-template-columns: repeat(8, 1fr);
   }
 }
 

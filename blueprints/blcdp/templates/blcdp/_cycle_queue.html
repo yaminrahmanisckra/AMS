@@ -2,6 +2,7 @@
   <div class="card-body">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
       <h2 class="h5 lcdp-section-title mb-0"><span class="lcdp-section-icon"><i class="fas fa-sync-alt" aria-hidden="true"></i></span>Cycle queue</h2>
+      <a class="btn btn-sm {{ 'btn-warning' if flagged_count else 'btn-outline-secondary' }}" href="{{ url_for('blcdp.review_sample') }}"><i class="fas fa-flag me-1" aria-hidden="true"></i>Flagged for you ({{ flagged_count or 0 }})</a>
       <form method="get" class="d-flex flex-wrap gap-2 align-items-center">
         <div class="btn-group btn-group-sm" role="group" aria-label="Which students">
           <a class="btn {{ 'btn-primary' if cycle_show == 'mine' else 'btn-outline-primary' }}" href="{{ url_for('blcdp.teacher_dashboard', show='mine', stage_id=cycle_stage_filter) }}">Waiting on me ({{ cycle_waiting_count }})</a>
@@ -25,7 +26,11 @@
         {% for row in cycle_rows %}
           {% set cycle = row.cycle %}{% set da = cycle.diagnostic_assignment %}
           <tr>
-            <td>{{ cycle.student.full_name if cycle.student else 'Student' }}<div class="small text-muted">{{ cycle.student.username if cycle.student else '' }}</div></td>
+            <td>{{ cycle.student.full_name if cycle.student else 'Student' }}<div class="small text-muted">{{ cycle.student.username if cycle.student else '' }}</div>
+              <div class="small">
+                {% if cycle.attempt_id %}<a href="{{ url_for('blcdp.attempt_report_pdf', attempt_id=cycle.attempt_id) }}" title="Diagnostic test report with bands"><i class="fas fa-file-pdf me-1"></i>Test PDF</a> · {% endif %}
+                <a href="{{ url_for('blcdp.student_progress_pdf', student_user_id=cycle.student_user_id) }}" title="Improvement report with graphs"><i class="fas fa-chart-line me-1"></i>Progress PDF</a>
+              </div></td>
             <td>{{ cycle.stage.name if cycle.stage else '—' }}<div class="small text-muted">Round {{ cycle.round_number }}</div></td>
             <td>
               {{ row.label }}{% if row.status == 'tasks_in_progress' %} {{ row.tasks_done }}/{{ row.tasks_total }}{% endif %}

@@ -1,0 +1,491 @@
+{% extends "base.html" %}
+{% block title %}Marks by Code – {{ cycle.name }}{% endblock %}
+{% block mobile_title %}Marks by Code{% endblock %}
+{% block extra_css %}
+<style>
+    .cm-table { font-size: .92rem; }
+    .cm-table th, .cm-table td { vertical-align: middle; white-space: nowrap; }
+    .cm-table thead th { background: #f6f7f9; position: sticky; top: 0; z-index: 2; }
+    .cm-table .cm-code { font-family: monospace; font-weight: 700; letter-spacing: .06em; }
+    .cm-table input.cm-mark { width: 4.6rem; text-align: center; }
+    .cm-table input.cm-alloc { width: 4.2rem; text-align: center; }
+    .cm-table input.cm-qlabel { width: 8rem; font-weight: 600; }
+    .cm-table input.cm-plabel { width: 4.6rem; }
+    .cm-table input.is-over { border-color: #dc3545; background: #fff1f2; }
+    .cm-table tr.cm-focus td { background: #fff8db; }
+    .cm-total { font-weight: 700; min-width: 3.5rem; text-align: center; }
+    .cm-status { min-height: 1.4rem; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="container-fluid my-3" style="max-width: 1400px;">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-1">
+            <li class="breadcrumb-item"><a href="{{ url_for('admission_exam.index') }}">Admission Exam</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('admission_exam.coding_dashboard', cycle_id=cycle.id) }}">Coded Scripts</a></li>
+            <li class="breadcrumb-item active">Marks by Code</li>
+        </ol>
+    </nav>
+    <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
+        <div>
+            <h4 class="fw-bold mb-0">{{ cycle.name }} — Written marks by code</h4>
+            <div class="small text-muted">
+                {% if revealed %}
+                <span class="badge bg-success">Rolls revealed</span> Marks are locked.
+                {% else %}
+                <span class="badge bg-secondary">Rolls hidden</span> Enter marks against the code on each script.
+                {% endif %}
+            </div>
+        </div>
+        {% if is_chair %}
+        <div class="d-flex flex-wrap gap-2">
+            {% if revealed %}
+            <a href="{{ url_for('admission_exam.coding_marks_pdf', cycle_id=cycle.id) }}" class="btn btn-outline-primary btn-sm"><i class="fas fa-file-pdf me-1"></i>PDF</a>
+            <a href="{{ url_for('admission_exam.coding_marks_xlsx', cycle_id=cycle.id) }}" class="btn btn-outline-success btn-sm"><i class="fas fa-file-excel me-1"></i>Excel</a>
+            <a href="{{ url_for('admission_exam.candidates_list', cycle_id=cycle.id) }}" class="btn btn-outline-dark btn-sm"><i class="fas fa-users me-1"></i>Candidates &amp; viva selection</a>
+            <form method="POST" action="{{ url_for('admission_exam.coding_hide', cycle_id=cycle.id) }}"
+                  onsubmit="return confirm('Hide the rolls again and unlock the marks?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-warning btn-sm"><i class="fas fa-eye-slash me-1"></i>Hide Rolls</button>
+            </form>
+            {% else %}
+            <form method="POST" action="{{ url_for('admission_exam.coding_reveal', cycle_id=cycle.id) }}" id="cm-reveal-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-danger btn-sm"><i class="fas fa-eye me-1"></i>Reveal Rolls</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endif %}
+    </div>
+
+    {% if counts and not revealed and (counts.marked_not_linked or counts.linked_not_marked or counts.absent) %}
+    <div class="alert alert-warning small py-2">
+        {% if counts.marked_not_linked %}<div>{{ counts.marked_not_linked|length }} code(s) have marks but no roll linked — their marks will not reach any candidate.</div>{% endif %}
+        {% if counts.linked_not_marked %}<div>{{ counts.linked_not_marked|length }} linked script(s) have no marks yet.</div>{% endif %}
+        {% if counts.absent %}<div>{{ counts.absent|length }} eligible candidate(s) have no linked script (absent or not scanned).</div>{% endif %}
+    </div>
+    {% endif %}
+
+    <div class="d-flex flex-wrap gap-2 align-items-end mb-2">
+        {% if not revealed %}
+        <button type="button" class="btn btn-outline-primary btn-sm" id="cm-add-q"><i class="fas fa-plus me-1"></i>Add Question</button>
+        {% endif %}
+        <div style="max-width: 420px; width: 100%;">
+            <label class="form-label small fw-semibold mb-1" for="cm-find">Enter a script code</label>
+            <div class="input-group">
+                <input type="text" class="form-control text-uppercase fw-bold" id="cm-find" placeholder="e.g. K7M4-QXZ" maxlength="9"
+                       autocapitalize="characters" spellcheck="false" style="letter-spacing: .1em;">
+                <button class="btn btn-primary" type="button" id="cm-find-btn"><i class="fas fa-plus me-1"></i>{% if revealed %}Find{% else %}Add / Find{% endif %}</button>
+                <button class="btn btn-outline-secondary" type="button" id="cm-scan-btn" title="Scan the QR on the script"><i class="fas fa-camera"></i></button>
+            </div>
+            <div class="form-text">Type the code on the script and press Enter: its row opens for marks. A script that is not in the list yet is added.</div>
+        </div>
+        {% if show_people %}
+        <div class="input-group input-group-sm" style="max-width: 240px;">
+            <label class="input-group-text" for="cm-sort">Sort</label>
+            <select class="form-select" id="cm-sort">
+                <option value="code">Code</option>
+                <option value="roll">Roll</option>
+                <option value="total">Total (high first)</option>
+            </select>
+        </div>
+        {% endif %}
+        <div class="ms-auto small cm-status" id="cm-status" role="status" aria-live="polite"></div>
+    </div>
+    <video id="cm-video" playsinline muted hidden style="max-width: 320px; width: 100%; border-radius: 10px; background: #111;"></video>
+
+    <div class="table-responsive border rounded" style="max-height: 72vh;">
+        <table class="table table-sm table-bordered mb-0 cm-table" id="cm-table">
+            <thead id="cm-head"></thead>
+            <tbody id="cm-body"></tbody>
+        </table>
+    </div>
+    <p class="small text-muted mt-2">
+        Rows are the codes of scripts linked in the hall. To mark a script that is not in the list, type or scan its code in "Enter a script code".
+        Marks save automatically. Totals are added up by the server.
+    </p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+    'use strict';
+    var SAVE_URL = {{ url_for('admission_exam.coding_marks_autosave', cycle_id=cycle.id)|tojson }};
+    var CHECK_URL = {{ url_for('admission_exam.coding_check_code', cycle_id=cycle.id)|tojson }};
+    var LOCKED = {{ revealed|tojson }};
+    var SHOW_PEOPLE = {{ show_people|tojson }};
+    var SORT_KEY = 'ams_coding_sort_{{ cycle.id }}';
+    var questions = {{ questions|tojson }};
+    var initialRows = {{ table_rows|tojson }};
+
+    var head = document.getElementById('cm-head');
+    var body = document.getElementById('cm-body');
+    var statusEl = document.getElementById('cm-status');
+    var dirty = {};
+    var saveTimer = null;
+    var seq = 0;
+
+    function uid(prefix) { seq += 1; return prefix + Date.now().toString(36) + seq; }
+    questions.forEach(function (q) {
+        q.id = q.id || uid('q');
+        q.parts.forEach(function (p) { p.id = p.id || uid('p'); });
+    });
+
+    // Marks are stored by label on the server; keep them by id here so renames are safe.
+    var rows = initialRows.map(function (r) {
+        var marks = {};
+        questions.forEach(function (q) {
+            var byLabel = (r.marks || {})[q.label] || {};
+            marks[q.id] = {};
+            q.parts.forEach(function (p) { marks[q.id][p.id] = byLabel[p.label] == null ? '' : String(byLabel[p.label]); });
+        });
+        return { code: r.code, display: r.display, roll: r.roll || '', name: r.name || '', marks: marks };
+    });
+
+    function status(text, ok) {
+        statusEl.textContent = text;
+        statusEl.className = 'ms-auto small cm-status ' + (ok === false ? 'text-danger' : (ok ? 'text-success' : 'text-muted'));
+    }
+
+    function num(v) {
+        if (v === null || v === undefined || String(v).trim() === '') return null;
+        var n = Number(v);
+        return isFinite(n) ? n : null;
+    }
+
+    function rowTotal(row) {
+        var sum = 0, any = false;
+        questions.forEach(function (q) {
+            q.parts.forEach(function (p) {
+                var n = num((row.marks[q.id] || {})[p.id]);
+                if (n !== null) { sum += n; any = true; }
+            });
+        });
+        return any ? Math.round(sum * 100) / 100 : null;
+    }
+
+    function el(tag, attrs, text) {
+        var node = document.createElement(tag);
+        Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+        if (text !== undefined) node.textContent = text;
+        return node;
+    }
+
+    function renderHead() {
+        head.innerHTML = '';
+        var r1 = el('tr'), r2 = el('tr');
+        var lead = SHOW_PEOPLE ? ['#', 'Code', 'Roll', 'Name'] : ['#', 'Code'];
+        lead.forEach(function (label) { r1.appendChild(el('th', { rowspan: '2' }, label)); });
+        questions.forEach(function (q, qi) {
+            var th = el('th', { colspan: String(q.parts.length), 'class': 'text-center' });
+            if (LOCKED) {
+                th.textContent = q.label;
+            } else {
+                var wrap = el('div', { 'class': 'd-flex gap-1 justify-content-center align-items-center' });
+                var input = el('input', { type: 'text', 'class': 'form-control form-control-sm cm-qlabel', value: q.label, 'aria-label': 'Question label' });
+                input.addEventListener('change', function () {
+                    var v = input.value.trim();
+                    if (!v || questions.some(function (o) { return o !== q && o.label === v; })) { input.value = q.label; return; }
+                    q.label = v; structureChanged();
+                });
+                var addPart = el('button', { type: 'button', 'class': 'btn btn-sm btn-outline-secondary', title: 'Add part' });
+                addPart.innerHTML = '<i class="fas fa-plus"></i>';
+                addPart.addEventListener('click', function () {
+                    if (q.parts.length === 1 && q.parts[0].label === 'Marks') q.parts[0].label = 'a';
+                    var label = String.fromCharCode(97 + q.parts.length);
+                    while (q.parts.some(function (o) { return o.label === label; })) { label += "'"; }
+                    q.parts.push({ id: uid('p'), label: label, allocated: null });
+                    structureChanged(true);
+                });
+                var del = el('button', { type: 'button', 'class': 'btn btn-sm btn-outline-danger', title: 'Remove question' });
+                del.innerHTML = '<i class="fas fa-times"></i>';
+                del.addEventListener('click', function () {
+                    if (questions.length === 1) { alert('Keep at least one question.'); return; }
+                    if (!confirm('Remove ' + q.label + ' and its marks?')) return;
+                    questions.splice(qi, 1); structureChanged(true);
+                });
+                wrap.appendChild(input); wrap.appendChild(addPart); wrap.appendChild(del);
+                th.appendChild(wrap);
+            }
+            r1.appendChild(th);
+            q.parts.forEach(function (p, pi) {
+                var pth = el('th', { 'class': 'text-center' });
+                var box = el('div', { 'class': 'd-flex gap-1 justify-content-center align-items-center' });
+                if (LOCKED) {
+                    box.textContent = (p.label === 'Marks' ? '' : p.label + ' ') + '(' + (p.allocated == null ? '–' : p.allocated) + ')';
+                } else {
+                    if (q.parts.length > 1) {
+                        var pl = el('input', { type: 'text', 'class': 'form-control form-control-sm cm-plabel', value: p.label, 'aria-label': 'Part label' });
+                        pl.addEventListener('change', function () {
+                            var v = pl.value.trim();
+                            if (!v || q.parts.some(function (o) { return o !== p && o.label === v; })) { pl.value = p.label; return; }
+                            p.label = v; structureChanged();
+                        });
+                        box.appendChild(pl);
+                    }
+                    var al = el('input', { type: 'number', min: '0', step: '0.5', 'class': 'form-control form-control-sm cm-alloc', placeholder: 'Max', 'aria-label': 'Allocated marks' });
+                    if (p.allocated != null) al.value = p.allocated;
+                    al.addEventListener('change', function () { p.allocated = num(al.value); structureChanged(); });
+                    box.appendChild(al);
+                    if (q.parts.length > 1) {
+                        var pd = el('button', { type: 'button', 'class': 'btn btn-sm btn-link text-danger p-0', title: 'Remove part' });
+                        pd.innerHTML = '<i class="fas fa-times-circle"></i>';
+                        pd.addEventListener('click', function () {
+                            q.parts.splice(pi, 1);
+                            if (q.parts.length === 1) q.parts[0].label = 'Marks';
+                            structureChanged(true);
+                        });
+                        box.appendChild(pd);
+                    }
+                }
+                pth.appendChild(box);
+                r2.appendChild(pth);
+            });
+        });
+        r1.appendChild(el('th', { rowspan: '2', 'class': 'text-center' }, 'Total'));
+        head.appendChild(r1); head.appendChild(r2);
+    }
+
+    function sortedRows() {
+        var list = rows.slice();
+        var key = SHOW_PEOPLE ? (localStorage.getItem(SORT_KEY) || 'code') : 'code';
+        list.sort(function (a, b) {
+            if (key === 'total') {
+                var ta = rowTotal(a), tb = rowTotal(b);
+                if (ta === tb) return a.code < b.code ? -1 : 1;
+                if (ta === null) return 1;
+                if (tb === null) return -1;
+                return tb - ta;
+            }
+            if (key === 'roll') {
+                var ra = num(a.roll), rb = num(b.roll);
+                if (ra !== null && rb !== null && ra !== rb) return ra - rb;
+                return (a.roll || '~').localeCompare(b.roll || '~');
+            }
+            return a.code < b.code ? -1 : (a.code > b.code ? 1 : 0);
+        });
+        return list;
+    }
+
+    function renderBody() {
+        body.innerHTML = '';
+        sortedRows().forEach(function (row, i) {
+            var tr = el('tr', { 'data-code': row.code });
+            tr.appendChild(el('td', { 'class': 'text-muted' }, String(i + 1)));
+            tr.appendChild(el('td', { 'class': 'cm-code' }, row.display));
+            if (SHOW_PEOPLE) {
+                tr.appendChild(el('td', {}, row.roll || '—'));
+                tr.appendChild(el('td', {}, row.name || ''));
+            }
+            var totalCell = el('td', { 'class': 'cm-total' });
+            questions.forEach(function (q) {
+                q.parts.forEach(function (p) {
+                    var td = el('td', { 'class': 'text-center' });
+                    var input = el('input', { type: 'number', min: '0', step: '0.25', 'class': 'form-control form-control-sm cm-mark', inputmode: 'decimal', 'aria-label': row.display + ' ' + q.label + ' ' + p.label });
+                    var value = (row.marks[q.id] || {})[p.id] || '';
+                    input.value = value;
+                    if (LOCKED) input.disabled = true;
+                    function check() {
+                        var n = num(input.value);
+                        var over = n !== null && (n < 0 || (p.allocated != null && n > p.allocated) || p.allocated == null);
+                        input.classList.toggle('is-over', over);
+                    }
+                    check();
+                    input.addEventListener('input', function () {
+                        row.marks[q.id] = row.marks[q.id] || {};
+                        row.marks[q.id][p.id] = input.value;
+                        check();
+                        var t = rowTotal(row);
+                        totalCell.textContent = t === null ? '' : t;
+                        dirty[row.code] = true;
+                        scheduleSave();
+                    });
+                    input.addEventListener('keydown', function (e) {
+                        if (e.key !== 'Enter') return;
+                        e.preventDefault();
+                        var all = Array.prototype.slice.call(body.querySelectorAll('input.cm-mark'));
+                        var next = all[all.indexOf(input) + 1];
+                        if (next) { next.focus(); next.select(); }
+                    });
+                    td.appendChild(input);
+                    tr.appendChild(td);
+                });
+            });
+            var t = rowTotal(row);
+            totalCell.textContent = t === null ? '' : t;
+            tr.appendChild(totalCell);
+            body.appendChild(tr);
+        });
+        if (!rows.length) {
+            var empty = el('tr');
+            empty.appendChild(el('td', { colspan: '99', 'class': 'text-center text-muted py-4' }, 'No linked scripts yet. Codes appear here once invigilators link them in the hall.'));
+            body.appendChild(empty);
+        }
+    }
+
+    function structureChanged(rerender) {
+        rows.forEach(function (r) { dirty[r.code] = true; });
+        renderHead();
+        renderBody();
+        scheduleSave();
+    }
+
+    function payload() {
+        return {
+            questions: questions.map(function (q) {
+                return { id: q.id, label: q.label, parts: q.parts.map(function (p) { return { id: p.id, label: p.label, allocated: p.allocated }; }) };
+            }),
+            rows: rows.filter(function (r) { return dirty[r.code]; }).map(function (r) {
+                var marks = {};
+                questions.forEach(function (q) {
+                    marks[q.label] = {};
+                    q.parts.forEach(function (p) { marks[q.label][p.label] = (r.marks[q.id] || {})[p.id] || ''; });
+                });
+                return { code: r.code, marks: marks };
+            })
+        };
+    }
+
+    function scheduleSave() {
+        if (LOCKED) return;
+        status('Unsaved changes…');
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(save, 1200);
+    }
+
+    function save() {
+        var sent = Object.keys(dirty);
+        status('Saving…');
+        fetch(SAVE_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify(payload()),
+            credentials: 'same-origin'
+        }).then(function (resp) {
+            return resp.json().catch(function () { return { ok: false, message: 'Server error' }; });
+        }).then(function (data) {
+            if (data.ok) {
+                sent.forEach(function (code) { delete dirty[code]; });
+                status('✓ Saved', true);
+            } else {
+                status('✗ ' + (data.message || 'Save failed').split('\n').slice(0, 3).join(' · '), false);
+            }
+        }).catch(function () {
+            status('✗ No network — changes will be sent with the next edit', false);
+        });
+    }
+
+    function focusRow(code) {
+        var tr = body.querySelector('tr[data-code="' + code + '"]');
+        if (!tr) return false;
+        body.querySelectorAll('tr.cm-focus').forEach(function (r) { r.classList.remove('cm-focus'); });
+        tr.classList.add('cm-focus');
+        tr.scrollIntoView({ block: 'center' });
+        var first = tr.querySelector('input.cm-mark:not([disabled])');
+        if (first) { first.focus(); first.select(); }
+        return true;
+    }
+
+    function findCode(raw) {
+        var code = String(raw || '').replace(/[\s-]/g, '').toUpperCase();
+        if (!code) return;
+        if (focusRow(code)) { findInput.value = ''; return; }
+        if (LOCKED) { status('Code not in this table.', false); return; }
+        fetch(CHECK_URL + '?code=' + encodeURIComponent(code), { credentials: 'same-origin' })
+            .then(function (resp) { return resp.json(); })
+            .then(function (data) {
+                if (!data.ok) { status('✗ ' + data.message, false); return; }
+                var marks = {};
+                questions.forEach(function (q) { marks[q.id] = {}; });
+                rows.push({ code: data.code, display: data.display, roll: '', name: '', marks: marks });
+                renderBody();
+                focusRow(data.code);
+                findInput.value = '';
+                status('Added ' + data.display, true);
+            })
+            .catch(function () { status('✗ No network', false); });
+    }
+
+    var findInput = document.getElementById('cm-find');
+    document.getElementById('cm-find-btn').addEventListener('click', function () { findCode(findInput.value); });
+    findInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); findCode(findInput.value); }
+    });
+
+    var video = document.getElementById('cm-video');
+    var stream = null;
+    document.getElementById('cm-scan-btn').addEventListener('click', function () {
+        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            status('Camera needs the https:// address of the site. Type the code.', false); return;
+        }
+        if (!('BarcodeDetector' in window)) { status('This browser cannot read QR codes. Use Chrome on Android, or type the code.', false); return; }
+        var detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+        navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }).then(function (s) {
+            stream = s; video.srcObject = s; video.hidden = false; return video.play();
+        }).then(function () {
+            (function tick() {
+                if (!stream) return;
+                detector.detect(video).then(function (codes) {
+                    if (codes.length) {
+                        stream.getTracks().forEach(function (t) { t.stop(); });
+                        stream = null; video.hidden = true;
+                        findInput.value = codes[0].rawValue;
+                        findCode(codes[0].rawValue);
+                        return;
+                    }
+                    setTimeout(tick, 200);
+                }).catch(function () { setTimeout(tick, 400); });
+            })();
+        }).catch(function (err) {
+            var name = (err && err.name) || 'unknown error';
+            status(name === 'NotAllowedError'
+                ? 'Camera permission is blocked for this site. Allow it in the browser settings, or type the code.'
+                : 'Camera could not start (' + name + '). Type the code.', false);
+        });
+    });
+
+    var addQ = document.getElementById('cm-add-q');
+    if (addQ) {
+        addQ.addEventListener('click', function () {
+            var n = questions.length + 1;
+            var label = 'Question ' + n;
+            while (questions.some(function (q) { return q.label === label; })) { n += 1; label = 'Question ' + n; }
+            var q = { id: uid('q'), label: label, parts: [{ id: uid('p'), label: 'Marks', allocated: null }] };
+            questions.push(q);
+            rows.forEach(function (r) { r.marks[q.id] = {}; });
+            structureChanged(true);
+        });
+    }
+
+    var sortSel = document.getElementById('cm-sort');
+    if (sortSel) {
+        sortSel.value = localStorage.getItem(SORT_KEY) || 'code';
+        sortSel.addEventListener('change', function () {
+            localStorage.setItem(SORT_KEY, sortSel.value);
+            renderBody();
+        });
+    }
+
+    var revealForm = document.getElementById('cm-reveal-form');
+    if (revealForm) {
+        revealForm.addEventListener('submit', function (e) {
+            if (Object.keys(dirty).length) {
+                e.preventDefault();
+                alert('Some marks are not saved yet. Wait for "Saved" and try again.');
+                return;
+            }
+            if (!confirm('Reveal all rolls now? Written marks will be copied to the candidates and marking will be locked.')) {
+                e.preventDefault();
+            }
+        });
+    }
+
+    window.addEventListener('beforeunload', function (e) {
+        if (Object.keys(dirty).length && !LOCKED) { e.preventDefault(); e.returnValue = ''; }
+    });
+
+    renderHead();
+    renderBody();
+})();
+</script>
+{% endblock %}

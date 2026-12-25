@@ -37,7 +37,21 @@
               <option value="{{ stage.id }}">{{ stage.name }} ({{ stage.code }})</option>
             {% endfor %}
           </select>
-          <div class="form-text">The selected level guides the vocabulary, question complexity, and competency expectations.</div>
+          <div class="form-text">Each level tests its own skills, at its own depth, with two questions per skill (about 45–60 minutes).</div>
+          {% for stage in stages %}{% set profile = level_profiles.get(stage.id) %}{% if profile %}
+            <div class="card mt-2 lcdp-level-profile" data-stage-profile="{{ stage.id }}" {% if not loop.first %}hidden{% endif %}>
+              <div class="card-body small">
+                <div><strong>Thinking level (Bloom):</strong> {{ profile.bloom|join(' → ') }}</div>
+                <div><strong>Answer structures:</strong> {{ profile.structures|join(', ') }}</div>
+                <div class="mt-1"><strong>Skills tested:</strong></div>
+                <ul class="mb-0">
+                  {% for skill in profile.skills %}
+                    <li>{{ skill.name }}{% if skill.core %} <span class="badge text-bg-primary">core</span>{% endif %} — {{ skill.descriptor }}</li>
+                  {% endfor %}
+                </ul>
+              </div>
+            </div>
+          {% endif %}{% endfor %}
         </div>
 
         <div class="mb-3">
@@ -168,6 +182,13 @@
       assessmentSelect.disabled = !isShared;
       submitButton.textContent = isShared ? 'Assign diagnostic test' : 'Queue AI test drafts';
     };
+    const showLevelProfile = () => {
+      document.querySelectorAll('[data-stage-profile]').forEach((card) => {
+        card.hidden = card.dataset.stageProfile !== stageSelect.value;
+      });
+    };
+    stageSelect.addEventListener('change', showLevelProfile);
+    showLevelProfile();
     selectAllStudents.addEventListener('change', () => {
       selectedStudentCheckboxes.forEach((checkbox) => {
         checkbox.checked = selectAllStudents.checked;

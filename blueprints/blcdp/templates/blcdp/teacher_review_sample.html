@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% include 'blcdp/_theme.html' %}
+
+{% block title %}Review sample{% endblock %}
+
+{% block content %}
+<div class="container mt-4 lcdp-page">
+  {% include 'blcdp/_back.html' %}
+  <h1 class="h3">Review sample</h1>
+  <p class="text-muted">AI already applied these decisions so students keep moving. Check them: confirm, or open one to change it. Changing a decision undoes what AI opened, if the student has not started it.</p>
+  {% set reasons = {'low_confidence': 'AI was unsure', 'borderline': 'Close to the mastery line', 'sample': 'Random sample', 'needs_teacher': 'Needs your next step'} %}
+  {% for row in rows %}
+    {% set a = row.assignment %}
+    <div class="card"><div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div>
+        <strong>{{ a.student.full_name if a.student else 'Student' }}</strong> — {{ a.task.title }}
+        <div class="small text-muted">
+          {{ a.task.subcompetency.name if a.task.subcompetency else '' }} ·
+          AI decided: <strong>{{ 'Mastered' if row.mastery == 'mastered' else 'More practice' }}</strong> ·
+          <span class="badge bg-warning text-dark">{{ reasons.get(row.evaluation.flag_reason, row.evaluation.flag_reason) }}</span>
+          · Hints {{ row.hints.hint }}, draft checks {{ row.hints.check }}
+        </div>
+        {% if row.note %}<div class="small text-danger">{{ row.note }}</div>{% endif %}
+      </div>
+      <div class="d-flex gap-2">
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.review_ai_evaluation', evaluation_id=row.evaluation.id) }}">Open</a>
+        <form method="post" action="{{ url_for('blcdp.confirm_ai_decision', evaluation_id=row.evaluation.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-sm btn-primary" type="submit">Confirm</button>
+        </form>
+      </div>
+    </div></div>
+  {% else %}
+    <p class="text-muted">Nothing to review. AI decisions that need you will appear here.</p>
+  {% endfor %}
+</div>
+{% endblock %}

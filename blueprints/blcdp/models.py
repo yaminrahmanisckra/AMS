@@ -325,6 +325,9 @@ class BLCDPTask(db.Model):
     completion_rule = db.Column(db.Text, nullable=True)
     progression_rule = db.Column(db.Text, nullable=True)
     resources_json = db.Column(db.Text, nullable=True)
+    # Answer Guideline: the structure the answer uses (irac, creac, ...) and its Bloom level.
+    answer_structure = db.Column(db.String(30), nullable=True)
+    bloom_level = db.Column(db.String(20), nullable=True)
     version = db.Column(db.String(30), nullable=False, default='1.0')
     status = db.Column(db.String(20), nullable=False, default='draft', index=True)
     ai_provider = db.Column(db.String(30), nullable=True)
@@ -537,6 +540,10 @@ class BLCDPEvaluation(db.Model):
     reviewed_by_user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
     reviewed_at = db.Column(db.DateTime, nullable=True)
     teacher_override_json = db.Column(db.Text, nullable=True)
+    # True when the AI's decision was applied without waiting for a teacher.
+    auto_applied = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
+    # Why the teacher should look at it (low_confidence, borderline, sample); NULL if not flagged.
+    flag_reason = db.Column(db.String(30), nullable=True, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
@@ -690,3 +697,16 @@ class BLCDPLearningCycle(db.Model):
     stage = db.relationship('BLCDPStage')
     diagnostic_assignment = db.relationship('BLCDPDiagnosticAssignment')
     plan = db.relationship('BLCDPDevelopmentPlan')
+
+
+class BLCDPTutorMessage(db.Model):
+    """AI tutor exchange inside a task: a hint request or a draft check."""
+    __tablename__ = 'blcdp_tutor_message'
+
+    id = db.Column(db.Integer, primary_key=True)
+    window_id = db.Column(db.Integer, db.ForeignKey('operational_window.id'), nullable=True, index=True)
+    assignment_id = db.Column(db.Integer, db.ForeignKey('blcdp_task_assignment.id'), nullable=False, index=True)
+    kind = db.Column(db.String(10), nullable=False)  # hint | check
+    role = db.Column(db.String(10), nullable=False)  # student | ai
+    content = db.Column(db.Text, nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)

@@ -1,0 +1,509 @@
+{% extends "base.html" %}
+{% block title %}Link Code to Roll – {{ cycle.name }}{% endblock %}
+{% block mobile_title %}Link Code to Roll{% endblock %}
+{% block extra_css %}
+<style>
+    /* Own layout (no Bootstrap input-group): the site theme stretches those on phones. */
+    .cl-page {
+        --cl-accent: #1f7a6f;
+        --cl-accent-soft: #e3f3f0;
+        --cl-line: #d5dcdf;
+        --cl-ink: #1c2b33;
+        max-width: 560px;
+        margin: 0 auto;
+        padding: 12px 14px calc(120px + env(safe-area-inset-bottom));
+        color: var(--cl-ink);
+    }
+    .cl-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; font-size: .9rem; }
+    .cl-top a { color: var(--cl-accent); text-decoration: none; }
+    .cl-badge { background: #fff3cd; border: 1px solid #f0d46a; border-radius: 999px; padding: 2px 10px; font-size: .8rem; }
+    .cl-title { margin: 0 0 14px; }
+    .cl-title small { display: block; color: #6b7a82; font-size: .85rem; }
+    .cl-title h1 { font-size: 1.35rem; font-weight: 700; margin: 2px 0 0; }
+
+    .cl-card { background: #fff; border: 1px solid var(--cl-line); border-radius: 16px; padding: 14px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.05); }
+    .cl-step { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1rem; margin-bottom: 12px; }
+    .cl-step span { width: 28px; height: 28px; border-radius: 50%; background: var(--cl-accent); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: .9rem; flex: 0 0 28px; }
+
+    .cl-scan-row { display: grid; grid-template-columns: 1fr; margin-bottom: 10px; }
+    .cl-scan-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 84px; border-radius: 14px; border: 2px solid var(--cl-accent); background: var(--cl-accent-soft); color: var(--cl-accent); font-weight: 600; font-size: .95rem; padding: 8px; }
+    .cl-scan-btn i { font-size: 1.6rem; }
+    .cl-scan-btn.cl-primary { background: var(--cl-accent); color: #fff; }
+    .cl-scan-btn:active { transform: scale(.98); }
+
+    .cl-live { position: relative; margin-bottom: 10px; }
+    .cl-video { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #111; border-radius: 14px; display: block; }
+    .cl-live::after { content: ''; position: absolute; inset: 18% 22%; border: 3px solid rgba(255,255,255,.85); border-radius: 14px; pointer-events: none; }
+    .cl-stop { position: absolute; top: 8px; right: 8px; z-index: 2; border: 0; border-radius: 999px; background: rgba(0,0,0,.6); color: #fff; padding: 6px 12px; font-size: .85rem; }
+    .cl-note { color: #5b6a72; font-size: .88rem; margin: 0 0 10px; }
+
+    .cl-page .cl-label { display: block; font-size: .85rem; font-weight: 600; color: #5b6a72; margin: 0 0 6px; padding: 0; min-height: 0; line-height: 1.3; }
+    .cl-field { display: block; width: 100%; box-sizing: border-box; border: 2px solid var(--cl-line); border-radius: 14px; background: #fff; color: var(--cl-ink); outline: none; }
+    .cl-field:focus, .cl-rollbox:focus-within { border-color: var(--cl-accent); box-shadow: 0 0 0 4px rgba(31,122,111,.15); }
+    .cl-code { height: 60px; padding: 0 12px; font: 700 1.6rem/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .14em; text-align: center; text-transform: uppercase; }
+    .cl-code.cl-scanned { border-color: #0d6efd; background: #f1f6ff; }
+    .cl-rollbox.cl-omr { border-color: #0d6efd; background: #f1f6ff; }
+    .cl-omr-note { color: #0d6efd; font-size: .85rem; font-weight: 600; margin: 6px 0 0; }
+
+    .cl-rollbox { display: flex; align-items: stretch; width: 100%; box-sizing: border-box; min-height: 84px; border: 2px solid var(--cl-line); border-radius: 16px; background: #fff; overflow: hidden; }
+    .cl-prefix { flex: 0 0 auto; display: flex; align-items: center; padding: 0 14px; background: var(--cl-accent-soft); color: var(--cl-accent); font-weight: 800; font-size: 1.5rem; border-right: 2px solid var(--cl-line); white-space: nowrap; }
+    .cl-page input.cl-roll { flex: 1 1 auto; min-width: 0; width: 100%; border: 0; outline: none; background: transparent; padding: 0 14px; font-size: 2.6rem; font-weight: 800; letter-spacing: .08em; color: var(--cl-ink); }
+    .cl-page input.cl-roll::placeholder { color: #b7c1c6; font-weight: 600; font-size: 1.6rem; letter-spacing: 0; }
+    .cl-error { color: #c0392b; font-size: .85rem; margin-top: 6px; min-height: 1.1em; }
+
+
+    .cl-footer { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1030; background: rgba(255,255,255,.96); border-top: 1px solid var(--cl-line); padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); backdrop-filter: blur(6px); }
+    .cl-footer-inner { max-width: 560px; margin: 0 auto; }
+    .cl-msg { min-height: 1.4em; text-align: center; font-weight: 600; font-size: .95rem; margin-bottom: 6px; }
+    .cl-msg.ok { color: #198754; }
+    .cl-msg.bad { color: #c0392b; }
+    .cl-save { width: 100%; min-height: 58px; border: 0; border-radius: 14px; background: #198754; color: #fff; font-size: 1.2rem; font-weight: 700; }
+    .cl-save:disabled { opacity: .6; }
+    .cl-help { color: #7a888f; font-size: .8rem; text-align: center; margin-top: 4px; }
+    .cl-problems { border: 2px solid #c0392b; background: #fdf0ee; }
+    .cl-problems h2 { font-size: 1rem; font-weight: 700; color: #c0392b; margin: 0 0 8px; }
+    .cl-problem { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid #f1c9c3; }
+    .cl-problem:first-of-type { border-top: 0; }
+    .cl-problem div { flex: 1; min-width: 0; font-size: .85rem; }
+    .cl-problem strong { display: block; font-size: 1rem; letter-spacing: .05em; }
+    .cl-problem button { flex: none; border: 1px solid #c0392b; background: #fff; color: #c0392b; border-radius: 10px; padding: 6px 10px; font-weight: 600; }
+    input.cl-roll.cl-bad { color: #c0392b; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="cl-page">
+    <div class="cl-top">
+        <a href="{{ url_for('admission_exam.coding_dashboard', cycle_id=cycle.id) }}"><i class="fas fa-arrow-left me-1"></i>Coded Scripts</a>
+        <span class="cl-badge" id="cl-pending" hidden></span>
+    </div>
+    <div class="cl-title">
+        <small>{{ cycle.name }}</small>
+        <h1>Link code to roll</h1>
+    </div>
+
+    <section class="cl-card cl-problems" id="cl-problems" hidden>
+        <h2><i class="fas fa-exclamation-triangle me-1"></i>Not saved: check these scripts</h2>
+        <div id="cl-problem-list"></div>
+    </section>
+
+    <form id="cl-form" autocomplete="off" novalidate>
+        <section class="cl-card">
+            <div class="cl-step"><span>1</span>Script code</div>
+            <div class="cl-scan-row">
+                <button type="button" class="cl-scan-btn cl-primary" id="cl-live-btn">
+                    <i class="fas fa-qrcode"></i>Scan QR on Part 1
+                </button>
+            </div>
+            <div class="cl-live" id="cl-live" hidden>
+                <video id="cl-video" class="cl-video" playsinline muted></video>
+                <button type="button" class="cl-stop" id="cl-stop"><i class="fas fa-times me-1"></i>Stop</button>
+            </div>
+            <p class="cl-note" id="cl-camera-note">Scan the QR on Part 1, or type the code printed under it.</p>
+            <label class="cl-label" for="cl-code">Code</label>
+            <input type="text" id="cl-code" class="cl-field cl-code" placeholder="K7M4-QXZ" maxlength="9"
+                   autocapitalize="characters" spellcheck="false" enterkeyhint="next">
+            <div class="cl-error" id="cl-code-error"></div>
+        </section>
+
+        <section class="cl-card">
+            <div class="cl-step"><span>2</span>Roll written on Part 1</div>
+            <div class="cl-rollbox">
+                {% if cycle.roll_prefix %}<div class="cl-prefix" id="cl-prefix">{{ cycle.roll_prefix }}</div>{% endif %}
+                <input type="text" id="cl-roll" class="cl-roll" inputmode="numeric" pattern="[0-9]*" maxlength="12"
+                       placeholder="Number" enterkeyhint="done" aria-label="Roll number"
+                       {% if cycle.roll_prefix %}aria-describedby="cl-prefix"{% endif %}>
+            </div>
+            <div class="cl-error" id="cl-roll-error"></div>
+            <p class="cl-omr-note" id="cl-omr-note" hidden><i class="fas fa-braille me-1"></i>Read from the bubbles. Check it against the Roll No. box.</p>
+            {% if cycle.roll_prefix %}<p class="cl-note mb-0">Type only the number. <strong>{{ cycle.roll_prefix }}</strong> is added for you.</p>{% endif %}
+        </section>
+    </form>
+</div>
+
+<div class="cl-footer">
+    <div class="cl-footer-inner">
+        <div class="cl-msg" id="cl-msg" role="status" aria-live="polite"></div>
+        <button type="submit" form="cl-form" class="cl-save" id="cl-save"><i class="fas fa-link me-2"></i>Save link</button>
+        <div class="cl-help"><span id="cl-count">0</span> saved on this phone · names are never shown here</div>
+    </div>
+</div>
+{% endblock %}
+{% block scripts %}
+{% if roll_grid_layout %}<script src="{{ url_for('static', filename='js/omr_roll.js') }}?v=omr2"></script>{% endif %}
+<script>
+(function () {
+    'use strict';
+    var API = {{ url_for('admission_exam.coding_link_api', cycle_id=cycle.id)|tojson }};
+    var PREFIX = {{ (cycle.roll_prefix or '')|tojson }};
+    var QUEUE_KEY = 'ams_coding_link_queue_{{ cycle.id }}';
+    var COUNT_KEY = 'ams_coding_link_count_{{ cycle.id }}';
+    // Rolls this phone already saved or queued ({roll: code}) and items the server refused.
+    var SENT_KEY = 'ams_coding_link_sent_{{ cycle.id }}';
+    var PROBLEM_KEY = 'ams_coding_link_problems_{{ cycle.id }}';
+    var video = document.getElementById('cl-video');
+    var liveBox = document.getElementById('cl-live');
+    var note = document.getElementById('cl-camera-note');
+    var codeInput = document.getElementById('cl-code');
+    var rollInput = document.getElementById('cl-roll');
+    var codeError = document.getElementById('cl-code-error');
+    var rollError = document.getElementById('cl-roll-error');
+    var form = document.getElementById('cl-form');
+    var saveBtn = document.getElementById('cl-save');
+    var msg = document.getElementById('cl-msg');
+    var pendingEl = document.getElementById('cl-pending');
+    var countEl = document.getElementById('cl-count');
+    var stream = null;
+    var scanning = false;
+    // Bubble grid layout of the covers (mm), from script_cover.ROLL_GRID_LAYOUT.
+    var GRID = {{ roll_grid_layout|tojson }};
+    var omrNote = document.getElementById('cl-omr-note');
+    var rollBox = rollInput.closest('.cl-rollbox');
+    var frame = document.createElement('canvas');
+    var frameCtx = frame.getContext('2d', { willReadFrequently: true });
+
+    function markOmr(on) {
+        omrNote.hidden = !on;
+        if (rollBox) rollBox.classList.toggle('cl-omr', on);
+    }
+
+    function readJson(key, empty) {
+        try { return JSON.parse(localStorage.getItem(key) || '') || empty; } catch (e) { return empty; }
+    }
+    function rememberRoll(roll, code) {
+        var sent = readJson(SENT_KEY, {});
+        sent[roll] = code;
+        localStorage.setItem(SENT_KEY, JSON.stringify(sent));
+    }
+    function forgetRoll(roll, code) {
+        var sent = readJson(SENT_KEY, {});
+        if (sent[roll] === code) { delete sent[roll]; localStorage.setItem(SENT_KEY, JSON.stringify(sent)); }
+    }
+
+    var problemsBox = document.getElementById('cl-problems');
+    var problemList = document.getElementById('cl-problem-list');
+    function renderProblems() {
+        var items = readJson(PROBLEM_KEY, []);
+        problemsBox.hidden = !items.length;
+        problemList.innerHTML = '';
+        items.forEach(function (item, i) {
+            var row = document.createElement('div');
+            row.className = 'cl-problem';
+            var text = document.createElement('div');
+            var title = document.createElement('strong');
+            title.textContent = item.code + ' · ' + item.roll;
+            text.appendChild(title);
+            text.appendChild(document.createTextNode(item.message || 'Not saved'));
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Fix';
+            btn.addEventListener('click', function () {
+                var list = readJson(PROBLEM_KEY, []);
+                list.splice(i, 1);
+                localStorage.setItem(PROBLEM_KEY, JSON.stringify(list));
+                renderProblems();
+                codeInput.value = item.code;
+                rollInput.value = PREFIX && item.roll.indexOf(PREFIX) === 0 ? item.roll.slice(PREFIX.length) : item.roll;
+                rollInput.focus();
+                rollInput.select();
+            });
+            row.appendChild(text);
+            row.appendChild(btn);
+            problemList.appendChild(row);
+        });
+    }
+    function addProblem(item, message) {
+        var list = readJson(PROBLEM_KEY, []);
+        list.push({ code: item.code, roll: item.roll, message: message });
+        localStorage.setItem(PROBLEM_KEY, JSON.stringify(list));
+        renderProblems();
+    }
+    renderProblems();
+
+    function rollProblem(text) {
+        rollError.textContent = text;
+        rollInput.classList.add('cl-bad');
+        show(text, false);
+        if (navigator.vibrate) navigator.vibrate([300, 100, 300]);
+        rollInput.focus();
+        rollInput.select();
+    }
+
+    function show(text, ok) {
+        msg.textContent = text;
+        msg.className = 'cl-msg ' + (ok ? 'ok' : 'bad');
+    }
+
+    function bumpCount() {
+        var n = (parseInt(sessionStorage.getItem(COUNT_KEY) || '0', 10) || 0) + 1;
+        sessionStorage.setItem(COUNT_KEY, String(n));
+        countEl.textContent = n;
+    }
+    countEl.textContent = sessionStorage.getItem(COUNT_KEY) || '0';
+
+    // A scanned code is highlighted in blue.
+    function markScanned(on) {
+        codeInput.classList.toggle('cl-scanned', on);
+    }
+    codeInput.addEventListener('input', function () {
+        codeInput.value = codeInput.value.toUpperCase();
+        codeError.textContent = '';
+        markScanned(false);
+    });
+    codeInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); rollInput.focus(); }
+    });
+    rollInput.addEventListener('input', function () {
+        rollInput.value = rollInput.value.replace(/\D/g, '');
+        rollError.textContent = '';
+        rollInput.classList.remove('cl-bad');
+        markOmr(false);   // typed by hand now
+    });
+
+    function resetForm() {
+        codeInput.value = '';
+        rollInput.value = '';
+        codeError.textContent = '';
+        rollError.textContent = '';
+        markScanned(false);
+        markOmr(false);
+    }
+
+    // --- Offline queue ------------------------------------------------------
+    function readQueue() {
+        try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch (e) { return []; }
+    }
+    function writeQueue(items) {
+        localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
+        pendingEl.hidden = !items.length;
+        pendingEl.textContent = items.length ? items.length + ' waiting to send' : '';
+    }
+    function postJson(url, payload) {
+        return fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify(payload),
+            credentials: 'same-origin'
+        }).then(function (resp) {
+            return resp.json().catch(function () { return { ok: false, message: 'Server error' }; })
+                .then(function (data) { return { status: resp.status, data: data }; });
+        });
+    }
+    function flushQueue() {
+        var items = readQueue();
+        if (!items.length || !navigator.onLine) return;
+        var item = items[0];
+        postJson(API, item).then(function (res) {
+            var rest = readQueue().slice(1);
+            writeQueue(rest);
+            if (res.data.ok) {
+                bumpCount();
+            } else {
+                // Refused after the network came back: keep it on screen until it is fixed.
+                forgetRoll(item.roll, item.code);
+                addProblem(item, res.data.message || 'Not saved');
+                show('A queued script was not saved. See the red box at the top.', false);
+                if (navigator.vibrate) navigator.vibrate([300, 100, 300]);
+            }
+            if (rest.length) flushQueue();
+        }).catch(function () { /* still offline */ });
+    }
+
+    form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var code = codeInput.value.replace(/[\s-]/g, '');
+        var number = rollInput.value.trim();
+        var ok = true;
+        if (code.length !== 7) { codeError.textContent = 'Scan the QR or type the 7-character code.'; ok = false; }
+        if (!number) { rollError.textContent = 'Type the roll number the candidate wrote.'; ok = false; }
+        if (!ok) { (code.length !== 7 ? codeInput : rollInput).focus(); return; }
+        var item = { code: code, roll: PREFIX + number };
+        // Same roll twice from this phone is stopped here when there is no network.
+        // Online, the server decides (the chairman may have unlinked a wrong link).
+        var earlier = readJson(SENT_KEY, {})[item.roll];
+        if (earlier && earlier !== code && !navigator.onLine) {
+            rollProblem('Roll ' + item.roll + ' was already saved from this phone with another script. Not saved. Keep this script aside and tell the chairman.');
+            return;
+        }
+        if (readQueue().some(function (q) { return q.roll === item.roll && q.code !== code; })) {
+            rollProblem('Roll ' + item.roll + ' is already waiting to send with another script. Not saved.');
+            return;
+        }
+        saveBtn.disabled = true;
+        postJson(API, item).then(function (res) {
+            show(res.data.message || (res.data.ok ? 'Saved' : 'Failed'), !!res.data.ok);
+            if (res.data.ok) {
+                rememberRoll(item.roll, code);
+                bumpCount();
+                if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+                resetForm();
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+                if (stream) startLive();
+            } else if (res.data.field === 'roll') {
+                rollProblem(res.data.message);
+            } else if (res.data.field === 'code') {
+                codeError.textContent = res.data.message;
+                if (navigator.vibrate) navigator.vibrate([300, 100, 300]);
+            } else {
+                rollInput.select();
+            }
+        }).catch(function () {
+            var items = readQueue();
+            items.push(item);
+            writeQueue(items);
+            rememberRoll(item.roll, code);
+            show('No network — kept on this phone, will send later.', true);
+            resetForm();
+        }).then(function () { saveBtn.disabled = false; });
+    });
+
+    // --- Reading the QR in the browser -------------------------------------
+    function detector() {
+        return ('BarcodeDetector' in window) ? new window.BarcodeDetector({ formats: ['qr_code'] }) : null;
+    }
+
+    // One camera frame -> canvas, so the QR and the bubbles are read from the same image.
+    function grabFrame() {
+        var w = video.videoWidth, h = video.videoHeight;
+        if (!w || !h) return null;
+        if (frame.width !== w || frame.height !== h) { frame.width = w; frame.height = h; }
+        frameCtx.drawImage(video, 0, 0, w, h);
+        return frame;
+    }
+
+    var lastQrs = [];
+    function detectQr(source) {
+        var d = detector();
+        if (!d || !source) return Promise.resolve(null);
+        return d.detect(source).then(function (codes) {
+            lastQrs = codes || [];
+            return codes.length ? codes[0] : null;
+        }).catch(function () { lastQrs = []; return null; });
+    }
+
+    // The page has the same QR on Part 1 and Part 2, and either may come first:
+    // try each copy of this code, so the bubbles are looked for beside Part 1's QR.
+    function readBubbles(qr) {
+        if (!window.AMSOmr || !GRID) return null;
+        try {
+            var image = frameCtx.getImageData(0, 0, frame.width, frame.height);
+            var copies = lastQrs.filter(function (q) { return q.rawValue === qr.rawValue; });
+            if (!copies.length) copies = [qr];
+            var first = null;
+            for (var i = 0; i < copies.length; i++) {
+                var res = window.AMSOmr.read(image, copies[i].cornerPoints, GRID);
+                if (res && res.reason !== 'no-marks' && res.reason !== 'too-far') return res;
+                if (!first) first = res;
+            }
+            return first;
+        } catch (e) { return null; }
+    }
+
+    // Live camera: the QR is read automatically.
+    function cameraError(err) {
+        var name = (err && err.name) || '';
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+            return 'Camera is blocked for this site. Allow the camera in the browser settings (lock icon → Permissions → Camera), or type the code.';
+        }
+        if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'No camera found. Type the code printed under the QR.';
+        if (name === 'NotReadableError') return 'The camera is in use by another app. Close it and try again.';
+        return 'Camera could not start (' + (name || 'unknown error') + '). Type the code printed under the QR.';
+    }
+
+    function stopCamera() {
+        scanning = false;
+        if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+        stream = null;
+        liveBox.hidden = true;
+    }
+
+    function startLive() {
+        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            note.textContent = 'The camera needs the https:// address of the site. Type the code instead.';
+            return;
+        }
+        if (!detector()) {
+            note.textContent = 'This browser cannot read QR codes. Type the code printed under the QR.';
+            return;
+        }
+        var start = stream ? Promise.resolve(stream) : navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'environment', width: { ideal: 1920 } }, audio: false
+        });
+        start.then(function (s) {
+            stream = s;
+            video.srcObject = s;
+            liveBox.hidden = false;
+            return video.play();
+        }).then(function () {
+            scanning = true;
+            note.textContent = GRID
+                ? 'Hold Part 1 in the frame: the QR and the roll bubbles are read automatically.'
+                : 'Hold the QR inside the frame. It is read automatically.';
+            var lastCode = null, votes = {}, tries = 0;
+            function finish(text) {
+                scanning = false;   // the camera stays on; it scans again after Save
+                note.textContent = text;
+            }
+            (function tick() {
+                if (!scanning) return;
+                var source = grabFrame();
+                detectQr(source).then(function (qr) {
+                    if (!scanning) return;
+                    if (qr) {
+                        var code = String(qr.rawValue || '').toUpperCase();
+                        if (code !== lastCode) {
+                            // New script: show the code at once, then read its bubbles.
+                            lastCode = code; votes = {}; tries = 0;
+                            codeInput.value = code;
+                            codeError.textContent = '';
+                            markScanned(true);
+                            rollInput.value = '';
+                            markOmr(false);
+                            if (navigator.vibrate) navigator.vibrate(60);
+                            if (!GRID) {   // roll bubbles are off for this exam: type the roll
+                                finish('Code read. Now type the roll the candidate wrote.');
+                                rollInput.focus();
+                                return;
+                            }
+                            note.textContent = 'Code read. Reading the roll bubbles…';
+                        }
+                        var result = readBubbles(qr);
+                        if (result && result.digits) {
+                            votes[result.digits] = (votes[result.digits] || 0) + 1;
+                            if (votes[result.digits] >= 2) {   // the same roll in 2 frames
+                                rollInput.value = result.digits;
+                                rollError.textContent = '';
+                                rollInput.classList.remove('cl-bad');
+                                markOmr(true);
+                                if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
+                                finish('Code and roll read. Check the roll against the Roll No. box, then Save.');
+                                return;
+                            }
+                        }
+                    }
+                    if (lastCode) {
+                        tries += 1;
+                        if (tries >= 10) {
+                            finish('Code read. The bubbles could not be read: type the roll from the Roll No. box.');
+                            rollInput.focus();
+                            return;
+                        }
+                    }
+                    setTimeout(tick, lastCode ? 150 : 250);
+                });
+            })();
+        }).catch(function (err) {
+            stopCamera();
+            note.textContent = cameraError(err);
+        });
+    }
+
+    document.getElementById('cl-live-btn').addEventListener('click', startLive);
+    document.getElementById('cl-stop').addEventListener('click', stopCamera);
+
+    window.addEventListener('online', flushQueue);
+    window.addEventListener('pagehide', stopCamera);
+    writeQueue(readQueue());
+    flushQueue();
+})();
+</script>
+{% endblock %}

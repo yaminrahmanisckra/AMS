@@ -519,17 +519,20 @@ def test_ai_diagnostic_drafts_are_individual_reviewed_and_student_scoped(
         db.session.add_all(students + users)
         db.session.commit()
         _link_blcdp_teacher_roster(teacher_user['teacher_id'], windows['w1_id'], students)
-        baseline = seed_phase_b_assessment(window_id=windows['w1_id'])
-        subcompetency_codes = [
-            row.code for row in BLCDPSubCompetency.query.filter_by(
-                framework_version_id=baseline.framework_version_id,
-                is_active=True,
-            ).order_by(BLCDPSubCompetency.sort_order.asc(), BLCDPSubCompetency.id.asc()).all()
-        ]
+        from blueprints.blcdp import guideline
+        from blueprints.blcdp.seed import seed_law_framework
+
+        law = seed_law_framework(window_id=windows['w1_id'])
         selected_stage = BLCDPStage.query.filter_by(
-            framework_version_id=baseline.framework_version_id,
+            framework_version_id=law.id,
             is_active=True,
         ).order_by(BLCDPStage.sort_order.desc()).first()
+        # A level tests only its own skills.
+        subcompetency_codes = list(guideline.LEVEL_PROFILE[selected_stage.code]['skills'])
+        assert BLCDPSubCompetency.query.filter(
+            BLCDPSubCompetency.framework_version_id == law.id,
+            BLCDPSubCompetency.code.in_(subcompetency_codes),
+        ).count() == len(subcompetency_codes)
         selected_stage_id = selected_stage.id
         selected_stage_name = selected_stage.name
         user_ids = [user.id for user in users]
@@ -560,21 +563,26 @@ def test_ai_diagnostic_drafts_are_individual_reviewed_and_student_scoped(
         call_number = len(calls)
         items = []
         for index, code in enumerate(subcompetency_codes):
-            if index == 0:
-                items.append({
-                    'subcompetency_code': code,
-                    'item_type': 'short_text',
-                    'prompt': f'Explain your reasoning in draft {call_number}.',
-                    'teacher_review_guidance': 'Check for a clear claim and supporting evidence.',
-                })
-            else:
-                items.append({
-                    'subcompetency_code': code,
-                    'item_type': 'multiple_choice',
-                    'prompt': f'Question {index} in draft {call_number}.',
-                    'options': [f'Choice {key}' for key in ('A', 'B', 'C', 'D')],
-                    'correct_answer': 'A',
-                })
+            items.append({
+                'subcompetency_code': code,
+                'role': 'quick',
+                'item_type': 'multiple_choice',
+                'bloom_level': 'analyze',
+                'prompt': f'Question {index} in draft {call_number}.',
+                'options': [f'Choice {key}' for key in ('A', 'B', 'C', 'D')],
+                'correct_answer': 'A',
+            })
+            items.append({
+                'subcompetency_code': code,
+                'role': 'applied',
+                'item_type': 'short_text',
+                'bloom_level': 'evaluate',
+                'action_verb': 'Evaluate',
+                'answer_structure': 'creac',
+                'prompt': f'Evaluate the problem {index} in draft {call_number}.',
+                'teacher_review_guidance': 'Check each CREAC part.',
+                'model_answer_outline': ['Conclusion first', 'Rule', 'Explanation', 'Application'],
+            })
         return {
             'text': json.dumps({
                 'title': f'Individual AI diagnostic {call_number}',
@@ -598,9 +606,10 @@ def test_ai_diagnostic_drafts_are_individual_reviewed_and_student_scoped(
             assert BLCDPAssessmentItem.query.filter_by(
                 assessment_id=assignment.assessment_id,
                 is_active=True,
-            ).count() == len(subcompetency_codes)
+            ).count() == 2 * len(subcompetency_codes)
 
     assert len(calls) == 2
+    assert 'CREAC' in calls[0] and 'Bloom levels analyze, evaluate, create' in calls[0]
     assert calls[0] != calls[1]
     assert all(f'Target educational level: {selected_stage_name}' in prompt for prompt in calls)
     with app.app_context():

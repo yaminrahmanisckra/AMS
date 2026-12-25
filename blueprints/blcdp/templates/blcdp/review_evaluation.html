@@ -14,9 +14,27 @@
     {% endif %}
   </p>
 
-  <div class="alert alert-warning">
-    AI output is provisional. The final educational decision remains with the reviewing teacher.
-  </div>
+  {% set reasons = {'low_confidence': 'AI was unsure', 'borderline': 'close to the mastery line', 'sample': 'random sample', 'needs_teacher': 'the area needs your next step'} %}
+  {% if evaluation.status == 'ai_applied' %}
+    <div class="alert alert-info">
+      AI already applied this decision: <strong>{{ 'Mastered' if ai_outcome.mastery == 'mastered' else 'More practice' }}</strong>{% if is_check_task %} on a mastery check{% endif %}.
+      {% if evaluation.flag_reason %}Flagged for you: {{ reasons.get(evaluation.flag_reason, evaluation.flag_reason) }}.{% endif %}
+      Confirm it, or choose another decision below; AI's changes are undone where the student has not started them.
+      {% if ai_outcome.note %}<div class="mt-1 text-danger">{{ ai_outcome.note }}</div>{% endif %}
+      {% if not evaluation.reviewed_at %}
+      <form method="post" action="{{ url_for('blcdp.confirm_ai_decision', evaluation_id=evaluation.id) }}" class="mt-2">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="next" value="{{ url_for('blcdp.review_sample') }}">
+        <button class="btn btn-sm btn-primary" type="submit">Confirm AI decision</button>
+      </form>
+      {% endif %}
+    </div>
+  {% elif evaluation.status == 'provisional' %}
+    <div class="alert alert-warning">
+      AI output is provisional. The final educational decision remains with the reviewing teacher.
+    </div>
+  {% endif %}
+  {% if tutor_counts %}<p class="small text-muted">AI tutor use on this task: {{ tutor_counts.hint }} hints, {{ tutor_counts.check }} draft checks.</p>{% endif %}
 
   {% if assignment %}
     <div class="card mb-3"><div class="card-body">
@@ -83,10 +101,10 @@
         <option value="rejected">Reject AI evaluation</option>
       </select>
     </div>
-    {% if evaluation.status == 'provisional' %}
+    {% if evaluation.status in ('provisional', 'ai_applied') %}
     <fieldset class="mb-3">
       <legend class="h6">Is this skill mastered?</legend>
-      <div class="form-check"><input class="form-check-input" type="radio" name="mastery" id="mastery_mastered" value="mastered" {{ 'checked' if ai_recommendation == 'mastered' }}><label class="form-check-label" for="mastery_mastered">Mastered — close this area (remaining tasks in it are skipped)</label></div>
+      <div class="form-check"><input class="form-check-input" type="radio" name="mastery" id="mastery_mastered" value="mastered" {{ 'checked' if ai_recommendation == 'mastered' }}><label class="form-check-label" for="mastery_mastered">Mastered — {% if is_check_task %}close this area{% else %}skip the rest of this area and give a mastery check{% endif %}</label></div>
       <div class="form-check"><input class="form-check-input" type="radio" name="mastery" id="mastery_more" value="more_practice" {{ 'checked' if ai_recommendation != 'mastered' }}><label class="form-check-label" for="mastery_more">More practice — open the next task in this area, or have AI write one</label></div>
       <div class="form-text">Applies when you approve. "Request revision" asks the student to redo this task and adds an AI follow-up practice.{% if followups_left is not none %} Follow-up practices left in this area: {{ followups_left }}.{% endif %}</div>
     </fieldset>

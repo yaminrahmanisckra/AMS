@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% block title %}Coded Answer Scripts – {{ cycle.name }}{% endblock %}
+{% block mobile_title %}Coded Scripts{% endblock %}
+{% block content %}
+<div class="container my-4" style="max-width: 1000px;">
+    <nav aria-label="breadcrumb">
+        <ol class="breadcrumb mb-1">
+            <li class="breadcrumb-item"><a href="{{ url_for('admission_exam.index') }}">Admission Exam</a></li>
+            <li class="breadcrumb-item"><a href="{{ url_for('admission_exam.cycle_detail', cycle_id=cycle.id) }}">{{ cycle.name }}</a></li>
+            <li class="breadcrumb-item active">Coded Scripts</li>
+        </ol>
+    </nav>
+    <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
+        <div>
+            <h3 class="fw-bold mb-0"><i class="fas fa-qrcode me-2"></i>Coded Answer Scripts</h3>
+            <div class="small text-muted">
+                Written exam ·
+                {% if cycle.rolls_revealed_at %}
+                <span class="badge bg-success">Rolls revealed</span>
+                {% else %}
+                <span class="badge bg-secondary">Rolls hidden</span>
+                {% endif %}
+            </div>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+            {% if can_link %}
+            <a href="{{ url_for('admission_exam.coding_link', cycle_id=cycle.id) }}" class="btn btn-primary">
+                <i class="fas fa-camera me-1"></i>Link Code to Roll (phone)
+            </a>
+            {% endif %}
+            {% if can_mark %}
+            <a href="{{ url_for('admission_exam.coding_marks', cycle_id=cycle.id) }}" class="btn btn-success">
+                <i class="fas fa-table me-1"></i>Marks by Code
+            </a>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="row g-2 mb-4 text-center">
+        <div class="col-6 col-md-3"><div class="border rounded p-2"><div class="fs-4 fw-bold">{{ counts.printed }}</div><div class="small text-muted">Covers printed</div></div></div>
+        <div class="col-6 col-md-3"><div class="border rounded p-2"><div class="fs-4 fw-bold text-primary">{{ counts.linked }}</div><div class="small text-muted">Linked to a roll</div></div></div>
+        <div class="col-6 col-md-3"><div class="border rounded p-2"><div class="fs-4 fw-bold text-success">{{ counts.marked }}</div><div class="small text-muted">Marked</div></div></div>
+        <div class="col-6 col-md-3"><div class="border rounded p-2"><div class="fs-4 fw-bold">{{ counts.eligible }}</div><div class="small text-muted">Eligible with roll</div></div></div>
+    </div>
+
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-light"><strong>How it works</strong></div>
+        <div class="card-body small">
+            <ol class="mb-0">
+                <li>The chairman prints one A4 cover per answer script. Both parts carry the same code and QR.</li>
+                <li>In the hall, after the candidate writes the roll on Part 1, an <strong>invigilator</strong> scans the QR on a phone and types that roll. The roll stays hidden.</li>
+                <li>After the exam Part 1 is torn off and kept by the committee. <strong>Examiners</strong> enter marks against codes only.</li>
+                <li>When marking is done, the <strong>chairman</strong> reveals the rolls with one click. Written marks are copied to the candidates, ready for sorting and viva selection.</li>
+            </ol>
+        </div>
+    </div>
+
+    {% if can_print %}
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-light"><strong><i class="fas fa-print me-1"></i>Print answer script covers</strong></div>
+        <div class="card-body">
+            <form method="POST" action="{{ url_for('admission_exam.coding_set_omr', cycle_id=cycle.id) }}" class="mb-3">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="enabled" value="{{ '0' if cycle.coding_omr_enabled else '1' }}">
+                <div class="form-check form-switch">
+                    <input class="form-check-input" type="checkbox" role="switch" id="omr-switch"
+                           {% if cycle.coding_omr_enabled %}checked{% endif %} onchange="this.form.submit()">
+                    <label class="form-check-label fw-semibold" for="omr-switch">
+                        Roll bubbles (OMR) on Part 1: {{ 'ON' if cycle.coding_omr_enabled else 'OFF' }}
+                    </label>
+                </div>
+                <div class="form-text">
+                    {% if cycle.coding_omr_enabled %}
+                    Covers get a bubble grid for the roll, and the phone reads it with the QR. The Roll No. box and typing stay.
+                    {% else %}
+                    Covers have only the Roll No. box; invigilators type the roll after scanning the QR.
+                    {% endif %}
+                    The switch applies to covers printed or downloaded from now on.
+                </div>
+            </form>
+            <form method="POST" action="{{ url_for('admission_exam.coding_covers_pdf', cycle_id=cycle.id) }}" id="cover-form" novalidate>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="mb-2">
+                    <label class="form-label small mb-1" for="cover-title">Exam title on the cover</label>
+                    <input type="text" class="form-control" id="cover-title" name="title" maxlength="150" value="{{ cycle.name }}">
+                    <div class="form-text">Printed under the university and discipline name, e.g. LL.M. Admission Test 2026-27.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label small mb-1" for="cover-instructions">Instructions to the candidate (one per line, at most 8)</label>
+                    <textarea class="form-control" id="cover-instructions" name="instructions" rows="4" maxlength="1800">{{ default_instructions }}</textarea>
+                    <div class="form-text">Printed as a numbered list on Part 2. Bangla is fine. Your last text is remembered on this computer.</div>
+                </div>
+                <div class="row g-2 align-items-end">
+                    <div class="col-sm-5">
+                        <label class="form-label small mb-1" for="cover-count">{% if counts.printed %}How many more covers{% else %}Number of covers{% endif %}</label>
+                        <input type="number" min="1" max="2000" class="form-control" id="cover-count" name="count" value="{{ default_count }}">
+                    </div>
+                    <div class="col-sm-5">
+                        <button type="submit" name="action" value="new" class="btn btn-outline-primary w-100"><i class="fas fa-file-pdf me-1"></i>Print New Covers</button>
+                    </div>
+                </div>
+                <p class="small text-muted mt-2">
+                    {% if counts.printed %}
+                    {{ counts.printed }} cover(s) made so far (No. 1–{{ counts.printed }}, in printing order). New covers always get new codes,
+                    so they never repeat a cover already printed.
+                    {% else %}
+                    The suggested number is the eligible candidates plus 5% spare. Each cover gets a new code.
+                    {% endif %}
+                    Marks for the written exam on the candidates page are locked until you reveal the rolls.
+                </p>
+                {% if counts.printed %}
+                <hr>
+                <div class="row g-2 align-items-end">
+                    <div class="col-6 col-sm-3">
+                        <label class="form-label small mb-1" for="reprint-from">From No.</label>
+                        <input type="number" min="1" max="{{ counts.printed }}" class="form-control" id="reprint-from" name="from" value="1">
+                    </div>
+                    <div class="col-6 col-sm-3">
+                        <label class="form-label small mb-1" for="reprint-to">To No.</label>
+                        <input type="number" min="1" max="{{ counts.printed }}" class="form-control" id="reprint-to" name="to" value="{{ counts.printed }}">
+                    </div>
+                    <div class="col-sm-4">
+                        <button type="submit" name="action" value="again" class="btn btn-outline-secondary w-100"><i class="fas fa-redo me-1"></i>Download Again</button>
+                    </div>
+                </div>
+                <p class="small text-muted mt-2 mb-0">
+                    Lost a PDF? Download the same covers again by their number in printing order (the first cover printed is No. 1);
+                    the codes are unchanged. Print a cover again only if the first copy was never used: the same code cannot be linked to two rolls.
+                </p>
+                {% endif %}
+            </form>
+            <script>
+            (function () {
+                // Remember the cover title and instructions on this computer.
+                var key = 'ams_cover_text_{{ cycle.id }}';
+                var title = document.getElementById('cover-title');
+                var text = document.getElementById('cover-instructions');
+                try {
+                    var saved = JSON.parse(localStorage.getItem(key) || 'null');
+                    if (saved) { if (saved.title) title.value = saved.title; if (saved.instructions) text.value = saved.instructions; }
+                } catch (e) {}
+                document.getElementById('cover-form').addEventListener('submit', function () {
+                    try { localStorage.setItem(key, JSON.stringify({ title: title.value, instructions: text.value })); } catch (e) {}
+                });
+            })();
+            </script>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if is_chair and (counts.marked_not_linked or counts.linked_not_marked or counts.absent) %}
+    <div class="card shadow-sm mb-4 border-warning">
+        <div class="card-header bg-warning-subtle"><strong><i class="fas fa-exclamation-triangle me-1"></i>Check before revealing</strong></div>
+        <div class="card-body small">
+            {% if counts.marked_not_linked %}
+            <p class="mb-2"><strong>{{ counts.marked_not_linked|length }}</strong> code(s) have marks but no roll linked:
+                {% for c in counts.marked_not_linked %}<code>{{ display_code(c) }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
+                Scan their Part 1 on the phone page, or their marks will not reach any candidate.</p>
+            {% endif %}
+            {% if counts.linked_not_marked %}
+            <p class="mb-2"><strong>{{ counts.linked_not_marked|length }}</strong> linked script(s) have no marks yet.</p>
+            {% endif %}
+            {% if counts.absent %}
+            <p class="mb-0"><strong>{{ counts.absent|length }}</strong> eligible candidate(s) have no linked script (absent, or not scanned yet).</p>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+
+    {% if is_chair %}
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-light"><strong><i class="fas fa-unlink me-1"></i>Fix a wrong link</strong></div>
+        <div class="card-body">
+            <form method="POST" action="{{ url_for('admission_exam.coding_unlink', cycle_id=cycle.id) }}" class="row g-2 align-items-end"
+                  onsubmit="return confirm('Unlink this code from its roll?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="col-sm-4">
+                    <label class="form-label small mb-1" for="unlink-code">Code</label>
+                    <input type="text" class="form-control text-uppercase" id="unlink-code" name="code" placeholder="K7M4-QXZ" required
+                           {% if cycle.rolls_revealed_at %}disabled{% endif %}>
+                </div>
+                <div class="col-sm-3">
+                    <button type="submit" class="btn btn-outline-danger w-100" {% if cycle.rolls_revealed_at %}disabled{% endif %}>Unlink</button>
+                </div>
+            </form>
+            <p class="small text-muted mt-2 mb-0">If an invigilator typed a wrong roll, unlink the code here, then link it again from the phone page.
+                {% if cycle.rolls_revealed_at %}Hide the rolls first to change a link.{% endif %}</p>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if can_set_duty %}
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-light"><strong><i class="fas fa-user-tag me-1"></i>Coding duties</strong></div>
+        <div class="card-body">
+            {% if not members %}
+            <p class="small text-muted mb-0">Add committee members on the cycle page first.</p>
+            {% endif %}
+            <ul class="list-group">
+                {% for m in members %}
+                <li class="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div>
+                        <div class="fw-semibold">{{ m.user.full_name if m.user else 'Unknown user' }}</div>
+                        <span class="badge bg-light text-dark border">{{ m.position|capitalize }}</span>
+                    </div>
+                    {% if m.position == 'chairman' %}
+                    <span class="small text-muted">All coding tasks</span>
+                    {% else %}
+                    <form method="POST" action="{{ url_for('admission_exam.coding_set_duty', cycle_id=cycle.id, member_id=m.id) }}" class="d-flex gap-3 align-items-center">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        {% for d in ('invigilator', 'examiner') %}
+                        <label class="form-check mb-0">
+                            <input type="checkbox" class="form-check-input" name="coding_duty" value="{{ d }}"
+                                   {% if m.has_coding_duty(d) %}checked{% endif %}>
+                            <span class="form-check-label">{{ d|capitalize }}</span>
+                        </label>
+                        {% endfor %}
+                        <button type="submit" class="btn btn-sm btn-outline-primary">Save</button>
+                    </form>
+                    {% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+            <p class="small text-muted mt-2 mb-0">The chairman can do every coding task. A member can be an invigilator, an examiner, or both: invigilators link codes to rolls, examiners enter marks.</p>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if mapping %}
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-light d-flex justify-content-between align-items-center">
+            <strong><i class="fas fa-key me-1"></i>Decoded scripts ({{ mapping|length }})</strong>
+            <span>
+                <a href="{{ url_for('admission_exam.coding_marks_pdf', cycle_id=cycle.id) }}" class="btn btn-sm btn-outline-primary"><i class="fas fa-file-pdf me-1"></i>PDF</a>
+                <a href="{{ url_for('admission_exam.coding_marks_xlsx', cycle_id=cycle.id) }}" class="btn btn-sm btn-outline-success"><i class="fas fa-file-excel me-1"></i>Excel</a>
+            </span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm mb-0">
+                <thead><tr><th>#</th><th>Code</th><th>Roll</th><th>Name</th><th class="text-end">Total</th></tr></thead>
+                <tbody>
+                    {% for m in mapping %}
+                    <tr>
+                        <td>{{ loop.index }}</td>
+                        <td><code>{{ m.code }}</code></td>
+                        <td>{{ m.candidate.roll_no }}</td>
+                        <td>{{ m.candidate.full_name }}</td>
+                        <td class="text-end">{{ '%g'|format(m.total) if m.total is not none else '—' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

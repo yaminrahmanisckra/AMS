@@ -454,3 +454,167 @@ def seed_phase_e_rubrics(window_id=None):
 
     db.session.commit()
     return len(subcompetencies)
+
+
+# ---------------------------------------------------------------------------
+# Law framework (0.2.0-law): level-specific legal skills from the Answer Guideline
+# ---------------------------------------------------------------------------
+
+def seed_law_framework(window_id=None):
+    """Idempotently seed the law framework: levels, legal skills and level mappings."""
+    from . import guideline
+
+    version = BLCDPFrameworkVersion.query.filter_by(
+        window_id=window_id,
+        version=guideline.LAW_FRAMEWORK_VERSION,
+    ).first()
+    if version is not None and version.status == 'published':
+        return version
+    if version is None:
+        version = BLCDPFrameworkVersion(
+            window_id=window_id,
+            version=guideline.LAW_FRAMEWORK_VERSION,
+            title='LCDP Law Competency Framework',
+            description=(
+                'Level-specific legal skills aligned with the law discipline Answer Guideline '
+                '(OBE, Bloom levels, IRAC/CREAC/argumentative answer structures).'
+            ),
+            status='draft',
+        )
+        db.session.add(version)
+        db.session.flush()
+
+    stages = {}
+    for index, code in enumerate(guideline.LEVEL_PROFILE, start=1):
+        profile = guideline.LEVEL_PROFILE[code]
+        stage = BLCDPStage.query.filter_by(
+            window_id=window_id, framework_version_id=version.id, code=code,
+        ).first()
+        if stage is None:
+            stage = BLCDPStage(window_id=window_id, framework_version_id=version.id, code=code)
+            db.session.add(stage)
+        stage.name = profile['name']
+        stage.description = profile['description']
+        stage.sort_order = index
+        db.session.flush()
+        stages[code] = stage
+
+    subcompetencies = {}
+    for domain_index, (domain_code, domain_name, domain_description, skills) in enumerate(
+        guideline.LAW_DOMAINS, start=1,
+    ):
+        domain = BLCDPDomain.query.filter_by(
+            window_id=window_id, framework_version_id=version.id, code=domain_code,
+        ).first()
+        if domain is None:
+            domain = BLCDPDomain(
+                window_id=window_id, framework_version_id=version.id, code=domain_code, is_mvp=True,
+            )
+            db.session.add(domain)
+        domain.name = domain_name
+        domain.description = domain_description
+        domain.sort_order = domain_index
+        db.session.flush()
+        for sub_index, (sub_code, sub_name, sub_description, _structure) in enumerate(skills, start=1):
+            full_code = f'{domain_code}.{sub_code}'
+            sub = BLCDPSubCompetency.query.filter_by(
+                window_id=window_id, framework_version_id=version.id, code=full_code,
+            ).first()
+            if sub is None:
+                sub = BLCDPSubCompetency(
+                    window_id=window_id, framework_version_id=version.id, domain_id=domain.id, code=full_code,
+                )
+                db.session.add(sub)
+            sub.name = sub_name
+            sub.description = sub_description
+            sub.sort_order = domain_index * 10 + sub_index
+            db.session.flush()
+            subcompetencies[full_code] = sub
+            indicator_code = f'{full_code}.observable'
+            if BLCDPIndicator.query.filter_by(
+                window_id=window_id, framework_version_id=version.id, code=indicator_code,
+            ).first() is None:
+                db.session.add(BLCDPIndicator(
+                    window_id=window_id, framework_version_id=version.id, subcompetency_id=sub.id,
+                    code=indicator_code, observable_behavior=sub_description,
+                    evidence_type='written_submission', sort_order=1,
+                ))
+
+    for stage_code, profile in guideline.LEVEL_PROFILE.items():
+        stage = stages[stage_code]
+        for skill_code, (emphasis, descriptor) in profile['skills'].items():
+            sub = subcompetencies[skill_code]
+            mapping = BLCDPStageMapping.query.filter_by(
+                window_id=window_id, framework_version_id=version.id, stage_id=stage.id, subcompetency_id=sub.id,
+            ).first()
+            if mapping is None:
+                mapping = BLCDPStageMapping(
+                    window_id=window_id, framework_version_id=version.id, stage_id=stage.id, subcompetency_id=sub.id,
+                )
+                db.session.add(mapping)
+            mapping.emphasis = emphasis
+            mapping.stage_descriptor = descriptor
+
+    version.status = 'published'
+    version.published_at = datetime.utcnow()
+    db.session.commit()
+    return version
+
+
+def ensure_structure_rubric(subcompetency, structure, window_id=None):
+    """The approved guideline rubric for a skill answered in one structure; created when missing."""
+    from . import guideline
+
+    if structure not in guideline.STRUCTURES:
+        structure = guideline.structure_for(subcompetency.code)
+    code = f'rubric.{subcompetency.code}.{structure}'
+    rubric = BLCDPRubric.query.filter_by(
+        framework_version_id=subcompetency.framework_version_id,
+        subcompetency_id=subcompetency.id,
+        code=code,
+        version='1.0',
+    ).first()
+    if rubric is not None:
+        return rubric
+    rubric = BLCDPRubric(
+        window_id=window_id,
+        framework_version_id=subcompetency.framework_version_id,
+        subcompetency_id=subcompetency.id,
+        code=code,
+        title=f'{subcompetency.name} — {guideline.STRUCTURES[structure]["name"]}',
+        version='1.0',
+        status='approved',
+    )
+    db.session.add(rubric)
+    db.session.flush()
+    for sort_order, (criterion_code, title, description, maximum) in enumerate(
+        guideline.rubric_for(structure), start=1,
+    ):
+        db.session.add(BLCDPRubricCriterion(
+            rubric_id=rubric.id,
+            code=criterion_code,
+            title=title,
+            description=description,
+            max_score=maximum,
+            sort_order=sort_order,
+        ))
+    db.session.flush()
+    return rubric
+
+
+def rubric_for_task(task, window_id=None):
+    """The rubric a task is evaluated with: its guideline structure rubric, else the skill's default."""
+    from . import guideline
+
+    structure = getattr(task, 'answer_structure', None)
+    sub = task.subcompetency
+    if sub is not None and (structure or guideline.is_law_framework(
+        BLCDPFrameworkVersion.query.get(task.framework_version_id),
+    )):
+        return ensure_structure_rubric(sub, structure or guideline.structure_for(sub.code), window_id)
+    seed_phase_e_rubrics(window_id=window_id)
+    return BLCDPRubric.query.filter(
+        BLCDPRubric.subcompetency_id == task.subcompetency_id,
+        BLCDPRubric.status == 'approved',
+        BLCDPRubric.code == f'rubric.{sub.code}' if sub is not None else BLCDPRubric.id.isnot(None),
+    ).first() or BLCDPRubric.query.filter_by(subcompetency_id=task.subcompetency_id, status='approved').first()

@@ -1,11 +1,13 @@
 import json
 import math
+import re
 import uuid
 import time
 from datetime import datetime, timedelta
+from io import BytesIO
 
 import click
-from flask import abort, current_app, flash, jsonify, redirect, render_template, request, url_for
+from flask import abort, current_app, flash, jsonify, redirect, render_template, request, send_file, url_for
 from flask_login import login_required, current_user
 from sqlalchemy import or_
 
@@ -45,10 +47,22 @@ from .models import (
     BLCDPExpansionGate,
     BLCDPMessage,
     BLCDPLearningCycle,
+    BLCDPTutorMessage,
 )
 from . import cycle as lcdp_cycle
 from . import deletion as lcdp_deletion
-from .seed import seed_phase_b_assessment, seed_phase_c_tasks, seed_phase_e_rubrics
+from . import bands as lcdp_bands
+from . import report_data as lcdp_report_data
+from . import report_pdf as lcdp_report_pdf
+from . import guideline as lcdp_guideline
+from . import progression as lcdp_progression
+from .seed import (
+    rubric_for_task,
+    seed_law_framework,
+    seed_phase_b_assessment,
+    seed_phase_c_tasks,
+    seed_phase_e_rubrics,
+)
 from user_models import User
 
 
@@ -394,92 +408,12 @@ def _validated_task_resources(value):
     return resources
 
 
-def _generate_followup_practice(submission, evaluation, teacher_feedback, window_id):
-    """Create the next targeted practice after a teacher requests revision."""
-    assignment = BLCDPTaskAssignment.query.get(submission.assignment_id)
-    if assignment is None:
-        return None
-    version = BLCDPSubmissionVersion.query.get(evaluation.submission_version_id)
-    if version is None:
-        return None
-    code = f'followup-{version.id}'
-    existing = BLCDPTask.query.filter_by(code=code, student_user_id=submission.student_user_id).first()
-    if existing:
-        return existing
-    from utils.ai.client import generate_outline_json_with_meta
-
-    task = assignment.task
-    competency = task.subcompetency
-    prompt = (
-        'Create one short, specific follow-up practice activity for a learner who needs to '
-        'revise work on this competency. Use only the supplied work and rubric feedback. '
-        'Do not make claims about the learner beyond the evidence. Return JSON only: '
-        '{"subcompetency_code":"...","title":"...","learning_objective":"...",'
-        '"instructions":"...","difficulty":"foundation|developing|advanced",'
-        '"estimated_minutes":30,"reason":"...","resources":[{"title":"...",'
-        '"search_query":"..."}]}. Suggest reading titles/search queries, never invent URLs.\n\n'
-        f'Competency: {competency.code} — {competency.name}\n'
-        f'Previous task: {task.title}\nPrevious instructions: {task.instructions}\n'
-        f'Student submission: {(version.text_content or "")[:12000]}\n'
-        f'AI rubric feedback: {evaluation.feedback_json[:5000]}\n'
-        f'Teacher direction: {teacher_feedback[:3000]}'
-    )
-    result = generate_outline_json_with_meta(
-        'You design formative legal competency practice. Produce one actionable, supportive activity. JSON only.',
-        prompt, max_tokens=1800, max_retries=1,
-    )
-    data = _parse_ai_json_object(result.get('text') or '')
-    priority = [{'subcompetency_code': competency.code}]
-    validated = _validate_ai_tasks({'tasks': [data]}, priority)[competency.code]
-    followup = BLCDPTask(
-        window_id=window_id,
-        framework_version_id=task.framework_version_id,
-        subcompetency_id=task.subcompetency_id,
-        student_user_id=submission.student_user_id,
-        code=code,
-        title=validated['title'],
-        instructions=validated['instructions'],
-        learning_objective=validated['learning_objective'],
-        difficulty=validated['difficulty'],
-        estimated_minutes=validated['estimated_minutes'],
-        submission_type='text',
-        completion_rule='Submit the practice response for teacher review.',
-        progression_rule='Review the feedback and complete the next practice if assigned.',
-        resources_json=json.dumps(validated['resources'], ensure_ascii=False),
-        version='ai-followup-1',
-        status='approved',
-        ai_provider=result.get('provider'),
-        ai_model_name=result.get('model_name'),
-    )
-    db.session.add(followup)
-    db.session.flush()
-    plan_entry = BLCDPPlanEntry.query.get(assignment.plan_entry_id) if assignment.plan_entry_id else None
-    plan = BLCDPDevelopmentPlan.query.get(plan_entry.plan_id) if plan_entry else None
-    plan_entry_id = None
-    if plan:
-        entry = BLCDPPlanEntry(
-            plan_id=plan.id, task_id=followup.id,
-            sequence=max((item.sequence for item in plan.entries), default=0) + 1,
-            status='assigned', due_at=datetime.utcnow() + timedelta(days=7),
-        )
-        db.session.add(entry)
-        db.session.flush()
-        plan_entry_id = entry.id
-    db.session.add(BLCDPTaskAssignment(
-        window_id=window_id, plan_entry_id=plan_entry_id, task_id=followup.id,
-        student_user_id=submission.student_user_id,
-        assigned_by_user_id=current_user.id, status='assigned',
-        due_at=datetime.utcnow() + timedelta(days=7),
-    ))
-    db.session.commit()
-    return followup
-
-
 @blcdp_bp.route('/framework')
 @login_required
 def framework():
     window_id = get_session_window_id()
-    framework_version = (
+    # The law framework is the one new diagnostics use; show it.
+    framework_version = seed_law_framework(window_id=window_id) or (
         BLCDPFrameworkVersion.query
         .filter(
             BLCDPFrameworkVersion.status == 'published',
@@ -509,11 +443,38 @@ def framework():
             .all()
         )
 
+    level_matrix = None
+    if framework_version is not None and lcdp_guideline.is_law_framework(framework_version):
+        profiles = [lcdp_guideline.LEVEL_PROFILE.get(stage.code, {}) for stage in stages]
+        level_matrix = {
+            'rows': [
+                {
+                    'name': skill['name'],
+                    'cells': [
+                        (
+                            {
+                                'core': profile['skills'][code][0] == 'core',
+                                'descriptor': profile['skills'][code][1],
+                            }
+                            if code in profile.get('skills', {}) else None
+                        )
+                        for profile in profiles
+                    ],
+                }
+                for code, skill in lcdp_guideline.SKILLS.items()
+            ],
+            'bloom': [' → '.join(profile.get('bloom', ())) for profile in profiles],
+            'structures': [
+                ', '.join(lcdp_guideline.STRUCTURES[code]['name'].split(' (')[0] for code in profile.get('structures', ()))
+                for profile in profiles
+            ],
+        }
     return render_template(
         'blcdp/framework.html',
         framework_version=framework_version,
         stages=stages,
         domains=domains,
+        level_matrix=level_matrix,
     )
 
 
@@ -955,6 +916,24 @@ def submit_assessment(attempt_id):
     return redirect(url_for('blcdp.assessment_report', attempt_id=attempt.id))
 
 
+BLOOM_REACHED_LABELS = {
+    'basics_not_secure': 'basics not yet secure',
+    'knows_but_cannot_apply': 'knows the basics but cannot yet apply them',
+    'applies_partly': 'applies the skill partly',
+    'applies': 'applies the skill',
+}
+
+
+def _bloom_reached_by_skill(evidences):
+    """Law diagnostics have a quick (basics) and an applied item per skill; compare them."""
+    reached = {}
+    for sub_id, roles in lcdp_bands.role_ratios(evidences).items():
+        value = lcdp_bands.bloom_reached(roles, lcdp_cycle.MASTERY_THRESHOLD)
+        if value:
+            reached[sub_id] = value
+    return reached
+
+
 def _build_competency_profile(attempt, window_id):
     evidences = BLCDPCompetencyEvidence.query.filter_by(attempt_id=attempt.id).all()
     grouped = {}
@@ -965,6 +944,7 @@ def _build_competency_profile(attempt, window_id):
             sub['maximum'] += float(evidence.max_score or 0)
         sub['items'] += 1
 
+    bloom_reached = _bloom_reached_by_skill(evidences)
     domain_results = {}
     priorities = []
     for sub_id, values in grouped.items():
@@ -986,6 +966,8 @@ def _build_competency_profile(attempt, window_id):
             'completion_ratio': rate,
             'level': level,
         }
+        if sub_id in bloom_reached:
+            entry['bloom_reached'] = bloom_reached[sub_id]
         domain_results.setdefault(subcompetency.domain_id, []).append(entry)
         if level != 'demonstrated':
             priorities.append(entry)
@@ -1017,9 +999,8 @@ def _build_competency_profile(attempt, window_id):
     return existing
 
 
-@blcdp_bp.route('/attempts/<int:attempt_id>/report')
-@login_required
-def assessment_report(attempt_id):
+def _attempt_for_report(attempt_id):
+    """Return (attempt, is_teacher, diagnostic_assignment) the user may see, else None after a flash."""
     window_id = get_session_window_id()
     attempt = BLCDPAssessmentAttempt.query.filter(
         BLCDPAssessmentAttempt.id == attempt_id,
@@ -1027,8 +1008,7 @@ def assessment_report(attempt_id):
     ).first()
     if attempt is None:
         flash('Assessment attempt not found.', 'danger')
-        return redirect(url_for('blcdp.assessments'))
-
+        return None
     roles = set(parse_roles(current_user.role))
     is_teacher = bool(roles & {'admin', 'head', 'dean', 'teacher'})
     assessment = BLCDPAssessment.query.get(attempt.assessment_id)
@@ -1037,7 +1017,7 @@ def assessment_report(attempt_id):
         and assessment.generated_for_user_id not in (None, current_user.id)
     ):
         flash('Assessment attempt not found.', 'danger')
-        return redirect(url_for('blcdp.assessments'))
+        return None
     diagnostic_assignment = BLCDPDiagnosticAssignment.query.filter_by(
         attempt_id=attempt.id,
     ).first()
@@ -1047,7 +1027,19 @@ def assessment_report(attempt_id):
         and _blcdp_teacher_can_access_student(attempt.student_user_id)
     ):
         flash('You do not have permission to view this assessment report.', 'danger')
+        return None
+    return attempt, is_teacher, diagnostic_assignment
+
+
+
+@blcdp_bp.route('/attempts/<int:attempt_id>/report')
+@login_required
+def assessment_report(attempt_id):
+    window_id = get_session_window_id()
+    found = _attempt_for_report(attempt_id)
+    if found is None:
         return redirect(url_for('blcdp.assessments'))
+    attempt, is_teacher, diagnostic_assignment = found
 
     profile = BLCDPCompetencyProfile.query.filter_by(attempt_id=attempt.id).first()
     response_review = []
@@ -1120,10 +1112,20 @@ def assessment_report(attempt_id):
                 else None
             )
 
+    report_stage = BLCDPStage.query.get(attempt.stage_id) if attempt.stage_id else None
+    band_result = (
+        lcdp_bands.attempt_bands(attempt, report_stage.code if report_stage else None)
+        if profile and lcdp_bands.attempt_is_scored(attempt) else None
+    )
     return render_template(
         'blcdp/assessment_report.html',
         attempt=attempt,
         profile=profile,
+        bands=band_result,
+        band_by_code={row['code']: row for row in band_result['skills']} if band_result else {},
+        band_descriptors=lcdp_bands.BAND_DESCRIPTORS,
+        describe_band=lcdp_bands.describe,
+        report_stage=report_stage,
         profile_data=profile_data,
         priorities=priorities,
         previous_attempt=previous_attempt,
@@ -1135,6 +1137,45 @@ def assessment_report(attempt_id):
             and diagnostic_assignment.status == 'completed'
         ),
     )
+
+
+def _pdf_response(pdf_bytes, filename):
+    return send_file(BytesIO(pdf_bytes), mimetype='application/pdf', as_attachment=True, download_name=filename)
+
+
+@blcdp_bp.route('/attempts/<int:attempt_id>/report.pdf')
+@login_required
+def attempt_report_pdf(attempt_id):
+    found = _attempt_for_report(attempt_id)
+    if found is None:
+        return redirect(url_for('blcdp.assessments'))
+    attempt = found[0]
+    data = lcdp_report_data.test_report_data(attempt)
+    stamp = (data['submitted_at_bd'] or data['generated_at_bd']).strftime('%Y%m%d')
+    return _pdf_response(lcdp_report_pdf.render_test_report(data), f'lcdp-test-{attempt.id}-{stamp}.pdf')
+
+
+def _progress_pdf(student_user_id):
+    data = lcdp_report_data.improvement_report_data(student_user_id, get_session_window_id())
+    user = User.query.get(student_user_id)
+    safe_name = re.sub(r'[^A-Za-z0-9_-]+', '-', user.username if user else str(student_user_id)).strip('-')
+    stamp = data['generated_at_bd'].strftime('%Y%m%d')
+    return _pdf_response(lcdp_report_pdf.render_improvement_report(data), f'lcdp-progress-{safe_name}-{stamp}.pdf')
+
+
+@blcdp_bp.route('/me/progress.pdf')
+@login_required
+def my_progress_pdf():
+    return _progress_pdf(current_user.id)
+
+
+@blcdp_bp.route('/teacher/students/<int:student_user_id>/progress.pdf')
+@login_required
+def student_progress_pdf(student_user_id):
+    roles = set(parse_roles(current_user.role))
+    if not (roles & {'admin', 'head', 'dean', 'teacher'}) or not _blcdp_teacher_can_access_student(student_user_id):
+        abort(403)
+    return _progress_pdf(student_user_id)
 
 
 def _create_development_plan_from_attempt(attempt, created_by_user_id, window_id):
@@ -1220,7 +1261,12 @@ def _create_ai_development_plan_from_attempt(attempt, created_by_user_id, window
         priorities = []
     if not isinstance(priorities, list):
         priorities = []
-    allocation = lcdp_cycle.allocate_plan_budget(priorities)
+    stage_for_budget = BLCDPStage.query.get(assessment.stage_id) if assessment.stage_id else None
+    level_skills = lcdp_guideline.LEVEL_PROFILE.get(stage_for_budget.code if stage_for_budget else None, {})
+    core_codes = {
+        code for code, (emphasis, _descriptor) in level_skills.get('skills', {}).items() if emphasis == 'core'
+    }
+    allocation = lcdp_cycle.allocate_plan_budget(priorities, core_codes=core_codes)
     if not allocation:
         return None
 
@@ -1234,6 +1280,12 @@ def _create_ai_development_plan_from_attempt(attempt, created_by_user_id, window
     existing_plan_id = existing.id if existing else None
 
     stage = BLCDPStage.query.get(assessment.stage_id) if assessment.stage_id else None
+    stage_code = stage.code if stage else None
+    law_mode = lcdp_guideline.is_law_framework(BLCDPFrameworkVersion.query.get(framework_version_id))
+    bloom_by_code = {
+        row.get('subcompetency_code'): row.get('bloom_reached')
+        for row in priorities if isinstance(row, dict)
+    }
     from utils.ai.client import generate_outline_json_with_meta
 
     system_prompt = (
@@ -1253,11 +1305,28 @@ def _create_ai_development_plan_from_attempt(attempt, created_by_user_id, window
                 else f'{row["min_tasks"]} to {row["max_tasks"]}'
             ),
             'start_difficulty': row['start_difficulty'],
+            **({
+                'answer_structure': lcdp_guideline.structure_for(row['subcompetency_code'], stage_code),
+                'diagnosis': BLOOM_REACHED_LABELS.get(bloom_by_code.get(row['subcompetency_code']), 'not measured'),
+            } if law_mode else {}),
         }
         for row in allocation
     ]
+    guideline_text = ''
+    if law_mode:
+        guideline_text = (
+            f'{lcdp_guideline.brief(stage=stage_code)}\n'
+            'Each task must name its bloom_level (one of remember, understand, apply, analyze, '
+            'evaluate, create), an action_verb of that level, and the answer_structure the student '
+            'must use (general, statute_case, irac, creac or argumentative; normally the '
+            'competency\'s answer_structure). Within a competency, climb the Bloom levels: if the '
+            'diagnosis says the basics are not secure, begin at remember/understand; if the learner '
+            'knows the basics but cannot apply them, begin at apply with a short fact pattern. '
+            'Problem tasks must include the fact pattern itself. Write everything in English.\n'
+        )
     user_prompt = (
         f'Learner level: {stage.name if stage else "not specified"}.\n'
+        f'{guideline_text}'
         'For each competency below, create exactly the stated number of tasks. Weaker '
         'competencies have more tasks. Within a competency, order tasks from easier to harder '
         '(difficulty never goes down), starting at start_difficulty. Each task builds on the '
@@ -1269,7 +1338,9 @@ def _create_ai_development_plan_from_attempt(attempt, created_by_user_id, window
         'work in.\n'
         'Return JSON: {"overview":"...","tasks":[{"subcompetency_code":"...","title":"...",'
         '"learning_objective":"...","instructions":"...","difficulty":"foundation",'
-        '"estimated_minutes":30,"reason":"...","resources":[{"title":"...","search_query":"..."}]}]}\n\n'
+        '"estimated_minutes":30,"reason":"...","resources":[{"title":"...","search_query":"..."}]'
+        + (',"bloom_level":"apply","action_verb":"Apply","answer_structure":"irac"' if law_mode else '')
+        + '}]}\n\n'
         f'Competencies: {json.dumps(plan_rows, ensure_ascii=False)}'
     )
     result = generate_outline_json_with_meta(
@@ -1337,6 +1408,11 @@ def _create_ai_development_plan_from_attempt(attempt, created_by_user_id, window
                 completion_rule='Submit a complete response for AI and teacher review.',
                 progression_rule='The next task in this area opens when this one is reviewed.',
                 resources_json=json.dumps(task_data.get('resources', []), ensure_ascii=False),
+                answer_structure=(
+                    task_data.get('answer_structure')
+                    or lcdp_guideline.structure_for(code, stage_code)
+                ) if law_mode else task_data.get('answer_structure'),
+                bloom_level=task_data.get('bloom_level'),
                 version='ai-2.0',
                 status='draft',
                 ai_provider=result.get('provider'),
@@ -1685,9 +1761,24 @@ def task_assignment(assignment_id):
         task_resources = json.loads(assignment.task.resources_json or '[]')
     except (TypeError, ValueError, json.JSONDecodeError):
         task_resources = []
+    tutor_messages = BLCDPTutorMessage.query.filter_by(assignment_id=assignment.id).order_by(
+        BLCDPTutorMessage.id.asc()).all()
+    last_version = submission.versions[-1] if submission is not None and submission.versions else None
+    last_draft = next((m for m in reversed(tutor_messages) if m.role == 'student'
+                       and not m.content.startswith('(asked for a hint')), None)
+    if last_draft is not None and (last_version is None or last_draft.created_at > last_version.submitted_at):
+        draft_text = last_draft.content
+    else:
+        draft_text = last_version.text_content if last_version else ''
     delete_kwargs = {
         'can_delete_task': lcdp_deletion.can_delete_task(assignment, current_user.id),
         'delete_submission_count': lcdp_deletion.task_impact(assignment)['submissions'],
+        'tutor_messages': [m for m in tutor_messages if m.role == 'ai' or m.kind == 'check'],
+        'tutor_usage': tutor_usage(assignment.id),
+        'tutor_limits': TUTOR_LIMITS,
+        'draft_text': draft_text,
+        'is_check_task': lcdp_cycle.is_check_task(assignment.task),
+        'answer_guide': _answer_guide(assignment.task),
     }
     if submission is None:
         return render_template(
@@ -1706,6 +1797,21 @@ def task_assignment(assignment_id):
         task_resources=task_resources,
         **delete_kwargs,
     )
+
+
+def _answer_guide(task):
+    """The Answer Guideline checklist for a task's answer structure, or None."""
+    structure = task.answer_structure
+    if structure not in lcdp_guideline.STRUCTURES:
+        return None
+    spec = lcdp_guideline.STRUCTURES[structure]
+    return {
+        'name': spec['name'],
+        'section': spec['section'],
+        'bloom': (task.bloom_level or '').title(),
+        'checklist': lcdp_guideline.checklist(structure),
+        'rules': lcdp_guideline.PRESENTATION_RULES[1:6],
+    }
 
 
 @blcdp_bp.route('/tasks/<int:assignment_id>/submit', methods=['POST'])
@@ -1784,11 +1890,7 @@ def submit_task(assignment_id):
 
 def _queue_submission_evaluation(assignment, version, window_id):
     """Queue background AI evaluation of a submission version. Returns the job or None."""
-    seed_phase_e_rubrics(window_id=window_id)
-    rubric = BLCDPRubric.query.filter_by(
-        subcompetency_id=assignment.task.subcompetency_id,
-        status='approved',
-    ).first()
+    rubric = rubric_for_task(assignment.task, window_id)
     if rubric is None:
         return None
     job = BLCDPEvaluationJob.query.filter_by(
@@ -1852,11 +1954,7 @@ def request_ai_evaluation(submission_id):
         return redirect(url_for('blcdp.teacher_task_queue'))
 
     assignment = BLCDPTaskAssignment.query.get(submission.assignment_id)
-    seed_phase_e_rubrics(window_id=window_id)
-    rubric = BLCDPRubric.query.filter_by(
-        subcompetency_id=assignment.task.subcompetency_id,
-        status='approved',
-    ).first()
+    rubric = rubric_for_task(assignment.task, window_id)
     if rubric is None:
         flash('No approved rubric is available for this task.', 'danger')
         return redirect(url_for('blcdp.teacher_task_queue'))
@@ -1947,6 +2045,12 @@ def _parse_evaluation_json(text, rubric_criteria):
     return {'criteria': criteria, 'feedback': feedback, 'confidence': confidence}
 
 
+def _task_for_version(version):
+    submission = BLCDPSubmission.query.get(version.submission_id)
+    assignment = BLCDPTaskAssignment.query.get(submission.assignment_id) if submission else None
+    return assignment.task if assignment is not None else None
+
+
 def _execute_ai_evaluation_job(job):
     if job.job_type == 'diagnostic':
         return _execute_diagnostic_scoring_job(job)
@@ -1972,9 +2076,22 @@ def _execute_ai_evaluation_job(job):
         f'- {criterion.code}: {criterion.title} — {criterion.description} (0–{criterion.max_score})'
         for criterion in criteria
     )
+    task = _task_for_version(version)
+    structure = task.answer_structure if task is not None else None
+    guideline_note = ''
+    if structure in lcdp_guideline.STRUCTURES:
+        spec = lcdp_guideline.STRUCTURES[structure]
+        guideline_note = (
+            f'The student had to answer in the {spec["name"]} (Answer Guideline {spec["section"]}). '
+            'The rubric criteria are the parts of that structure. In each deficiency and correction, '
+            f'name the part (e.g. "{spec["parts"][0][1]}") and the guideline rule it misses. '
+            f'Presentation rules: {" ".join(lcdp_guideline.PRESENTATION_RULES[2:6])}\n'
+        )
     user_prompt = (
         f'Task competency: {rubric.title}\n'
-        f'Approved rubric version: {rubric.version}\n'
+        + (f'Task: {task.title}\nInstructions: {task.instructions[:4000]}\n' if task is not None else '')
+        + guideline_note
+        + f'Approved rubric version: {rubric.version}\n'
         f'{rubric_description}\n\n'
         'Student submission:\n'
         f'{version.text_content or ""}\n\n'
@@ -2008,6 +2125,9 @@ def _execute_ai_evaluation_job(job):
     job.provider = result.get('provider')
     job.model_name = result.get('model_name')
     db.session.add(evaluation)
+    db.session.flush()
+    # The AI decision applies at once; some are flagged for the teacher to look at.
+    lcdp_progression.auto_apply_evaluation(evaluation, window_id)
     db.session.commit()
     write_audit(
         'blcdp_ai_evaluation_completed',
@@ -2029,7 +2149,16 @@ def _diagnostic_rubric_text(item):
     except (TypeError, ValueError, json.JSONDecodeError):
         rubric = {}
     if isinstance(rubric, dict) and rubric:
-        return json.dumps(rubric, ensure_ascii=False)[:3000]
+        text = json.dumps(rubric, ensure_ascii=False)[:3000]
+        structure = rubric.get('answer_structure')
+        if structure in lcdp_guideline.STRUCTURES:
+            # Score the answer part by part of its guideline structure.
+            text += (
+                f'\nExpected answer structure: {lcdp_guideline.structure_text(structure)}\n'
+                'Spread the marks over these parts and, in the note, name the part that is '
+                'weakest or missing.'
+            )
+        return text
     return 'Score the clarity, accuracy and use of supporting reasons for the competency.'
 
 
@@ -2060,6 +2189,8 @@ def _parse_diagnostic_scores(text, items_by_id):
         }
     if set(scores) != set(items_by_id):
         raise ValueError('AI did not score every written answer.')
+    confidence = payload.get('confidence') if isinstance(payload, dict) else None
+    scores['_confidence'] = confidence if confidence in ('high', 'medium', 'low') else 'medium'
     return scores
 
 
@@ -2099,12 +2230,16 @@ def _execute_diagnostic_scoring_job(job):
     )
     user_prompt = (
         'Score every written answer below. Return JSON: {"items":[{"item_id":123,'
-        '"score":1.5,"note":"one or two sentences: what the answer shows and what is missing"}]}. '
+        '"score":1.5,"note":"one or two sentences: what the answer shows and what is missing"}],'
+        '"confidence":"high|medium|low"}. Use low confidence when answers are ambiguous or the '
+        'guidance does not fit them. '
         'Each score must be between 0 and that item\'s maximum score.\n\n'
         + '\n\n---\n\n'.join(blocks)
     )
     result = generate_outline_json_with_meta(system_prompt, user_prompt, max_tokens=2500, max_retries=1)
     scores = _parse_diagnostic_scores(result.get('text') or '', items_by_id)
+    confidence = scores.pop('_confidence')
+    auto_confirm = confidence != 'low'
     for response in responses:
         try:
             metadata = json.loads(response.evidence_json or '{}')
@@ -2114,14 +2249,39 @@ def _execute_diagnostic_scoring_job(job):
             metadata = {}
         metadata['ai_score'] = scores[response.item_id]['score']
         metadata['ai_note'] = scores[response.item_id]['note']
+        metadata['ai_confidence'] = confidence
         response.evidence_json = json.dumps(metadata, ensure_ascii=False)
-        if response.score_status != 'scored':
+        if response.score_status == 'scored':
+            continue
+        if auto_confirm:
+            item = items_by_id[response.item_id]
+            response.score = scores[response.item_id]['score']
+            response.score_status = 'scored'
+            for evidence in BLCDPCompetencyEvidence.query.filter_by(
+                attempt_id=attempt.id, response_id=response.id,
+            ).all():
+                evidence.score = response.score
+                evidence.max_score = item.max_score
+                evidence.measurement_status = 'ai_scored'
+                evidence.evidence_summary = f'AI score {response.score:g}/{item.max_score}.'
+        else:
             response.score_status = 'ai_scored'
     job.status = 'completed'
     job.provider = result.get('provider')
     job.model_name = result.get('model_name')
+    if auto_confirm:
+        db.session.flush()
+        profile = _build_competency_profile(attempt, job.window_id)
+        profile.status = 'confirmed'
+        profile.measurement_notes = (
+            'Objective answers are scored automatically; written answers were scored by AI. '
+            'For learning guidance only.'
+        )
+        db.session.add(profile)
     lcdp_cycle.refresh_cycle_for_attempt(attempt.id)
     db.session.commit()
+    if auto_confirm:
+        _auto_plan_for_attempt(attempt.id, job.window_id)
     write_audit(
         'blcdp_cycle_diagnostic_ai_scored',
         'blcdp_assessment_attempt',
@@ -2129,6 +2289,38 @@ def _execute_diagnostic_scoring_job(job):
         after={'job_id': job.id, 'item_count': len(responses), 'provider': job.provider},
     )
     return None
+
+
+def _auto_plan_for_attempt(attempt_id, window_id):
+    """AI drafts the plan from a confirmed diagnosis and opens it at once.
+
+    On failure the round stays at 'plan to draft' for the teacher.
+    """
+    attempt = BLCDPAssessmentAttempt.query.get(attempt_id)
+    diagnostic = BLCDPDiagnosticAssignment.query.filter_by(attempt_id=attempt_id).first()
+    if attempt is None or diagnostic is None:
+        return None
+    owner_id = diagnostic.assigned_by_user_id
+    try:
+        plan = _create_ai_development_plan_from_attempt(attempt, owner_id, window_id)
+        if plan is None or plan.status == 'approved':
+            db.session.commit()
+            return plan
+        db.session.flush()
+        plan.status = 'approved'
+        plan.approved_by_user_id = owner_id
+        plan.approved_at = datetime.utcnow()
+        lcdp_cycle.open_first_entries(plan, window_id, owner_id)
+        db.session.flush()
+        lcdp_cycle.refresh_cycle_for_plan(plan)
+        db.session.commit()
+    except Exception:  # noqa: BLE001 - the teacher can draft the plan instead
+        db.session.rollback()
+        current_app.logger.exception('LCDP automatic plan drafting failed for attempt %s', attempt_id)
+        return None
+    write_audit('blcdp_cycle_plan_auto_approved', 'blcdp_development_plan', str(plan.id),
+                after={'source_attempt_id': attempt_id, 'entry_count': len(plan.entries)})
+    return plan
 
 
 def _claim_and_execute_ai_job(job_id):
@@ -2280,7 +2472,78 @@ def review_ai_evaluation(evaluation_id):
         assignment=assignment,
         submission_text=version.text_content if version else '',
         followups_left=followups_left,
+        ai_outcome=lcdp_progression.stored_outcome(evaluation),
+        tutor_counts=tutor_usage(assignment.id) if assignment else None,
+        is_check_task=lcdp_cycle.is_check_task(assignment.task) if assignment else False,
     )
+
+
+def _apply_teacher_review(evaluation, decision, mastery, teacher_feedback, window_id,
+                          was_auto_applied, ai_outcome):
+    """Make the plan match the teacher's decision, undoing an AI outcome where it differs."""
+    version, submission, assignment, entry = lcdp_progression._context(evaluation)
+    if submission is None or assignment is None:
+        return
+    same_as_ai = (
+        was_auto_applied and decision in ('approved', 'amended')
+        and ai_outcome.get('mastery') == mastery
+    )
+    if same_as_ai:
+        return
+    if was_auto_applied:
+        kept = lcdp_progression.revert_task_outcome(evaluation, ai_outcome)
+        if kept:
+            flash('The student already started the task opened by AI, so it was kept.', 'info')
+        if entry is not None:
+            entry.status = 'assigned'
+            entry.mastery_status = None
+    if decision in ('approved', 'amended'):
+        outcome = lcdp_progression.apply_task_outcome(
+            evaluation, mastery, window_id, current_user.id, teacher_feedback,
+        )
+        if outcome.get('note'):
+            flash(outcome['note'], 'warning')
+        return
+    # Revision: the student redoes this task. Rejected: the AI result is set aside.
+    submission.status = 'revision_required' if decision == 'revision_required' else 'submitted'
+    assignment.status = 'revision_required' if decision == 'revision_required' else 'submitted'
+    assignment.completed_at = None
+    if entry is not None:
+        entry.status = 'assigned'
+        entry.mastery_status = None
+        db.session.flush()
+        lcdp_cycle.refresh_cycle_for_plan(entry.plan)
+
+
+@blcdp_bp.route('/evaluations/<int:evaluation_id>/confirm', methods=['POST'])
+@login_required
+def confirm_ai_decision(evaluation_id):
+    """One-click teacher confirmation of a flagged AI decision."""
+    if not _blcdp_teacher_allowed():
+        abort(403)
+    window_id = get_session_window_id()
+    evaluation = BLCDPEvaluation.query.filter(
+        BLCDPEvaluation.id == evaluation_id,
+        or_(BLCDPEvaluation.window_id == window_id, BLCDPEvaluation.window_id.is_(None)),
+    ).first()
+    student_user_id = _blcdp_evaluation_student_id(evaluation) if evaluation else None
+    if evaluation is None or student_user_id is None or not _blcdp_teacher_can_access_student(student_user_id):
+        flash('Evaluation not found.', 'danger')
+        return redirect(url_for('blcdp.review_sample'))
+    if evaluation.status == 'ai_applied' and evaluation.reviewed_at is None:
+        outcome = lcdp_progression.stored_outcome(evaluation)
+        evaluation.status = 'approved'
+        evaluation.reviewed_by_user_id = current_user.id
+        evaluation.reviewed_at = datetime.utcnow()
+        evaluation.teacher_override_json = json.dumps({
+            'decision': 'approved', 'confirmed_ai': True,
+            'mastery': outcome.get('mastery'), 'ai_outcome': outcome,
+        }, ensure_ascii=False)
+        db.session.commit()
+        write_audit('blcdp_ai_decision_confirmed', 'blcdp_evaluation', str(evaluation.id),
+                    after={'reviewed_by_user_id': current_user.id, 'flag_reason': evaluation.flag_reason})
+        flash('AI decision confirmed.', 'success')
+    return redirect(_safe_next('blcdp.review_sample'))
 
 
 @blcdp_bp.route('/evaluations/<int:evaluation_id>/review', methods=['POST'])
@@ -2304,9 +2567,11 @@ def finalize_ai_evaluation(evaluation_id):
         flash('You do not have permission to review this evaluation.', 'danger')
         return redirect(url_for('blcdp.teacher_task_queue'))
 
-    if evaluation.status != 'provisional':
+    if evaluation.reviewed_at is not None or evaluation.status not in ('provisional', 'ai_applied'):
         flash('This evaluation has already been reviewed.', 'info')
         return redirect(url_for('blcdp.review_ai_evaluation', evaluation_id=evaluation.id))
+    was_auto_applied = evaluation.status == 'ai_applied'
+    ai_outcome = lcdp_progression.stored_outcome(evaluation) if was_auto_applied else {}
 
     decision = (request.form.get('decision') or '').strip()
     if decision not in ('approved', 'amended', 'rejected', 'revision_required'):
@@ -2364,6 +2629,7 @@ def finalize_ai_evaluation(evaluation_id):
         'feedback': teacher_feedback,
         'criterion_scores': teacher_scores,
         'mastery': mastery if decision in ('approved', 'amended') else None,
+        'ai_outcome': ai_outcome or None,
     }, ensure_ascii=False)
 
     if score_differences:
@@ -2379,65 +2645,9 @@ def finalize_ai_evaluation(evaluation_id):
             disposition='open',
         ))
 
-    submission_version = BLCDPSubmissionVersion.query.get(evaluation.submission_version_id)
-    submission = BLCDPSubmission.query.get(submission_version.submission_id) if submission_version else None
-    assignment = BLCDPTaskAssignment.query.get(submission.assignment_id) if submission else None
-    plan_entry = (
-        BLCDPPlanEntry.query.get(assignment.plan_entry_id)
-        if assignment is not None and assignment.plan_entry_id else None
-    )
-    needs_followup = False
-    if submission:
-        if decision == 'revision_required':
-            submission.status = 'revision_required'
-            if assignment:
-                assignment.status = 'revision_required'
-            needs_followup = True
-        elif decision in ('approved', 'amended'):
-            submission.status = 'approved'
-            if assignment:
-                assignment.status = 'completed'
-                assignment.completed_at = datetime.utcnow()
-            if plan_entry is not None:
-                # Progress through the plan: a mastered area closes; otherwise the
-                # next task in the area opens, or AI writes a follow-up practice.
-                plan_entry.status = 'completed'
-                plan_entry.mastery_status = mastery
-                subcompetency_id = assignment.task.subcompetency_id
-                if mastery == 'mastered':
-                    lcdp_cycle.skip_locked_entries(plan_entry.plan, subcompetency_id)
-                elif lcdp_cycle.unlock_next_entry(
-                    plan_entry.plan, subcompetency_id, window_id, current_user.id,
-                ) is None:
-                    needs_followup = True
-    if needs_followup and plan_entry is not None and lcdp_cycle.followup_count(
-        plan_entry.plan, assignment.task.subcompetency_id,
-    ) >= lcdp_cycle.MAX_FOLLOWUPS_PER_COMPETENCY:
-        needs_followup = False
-        flash(
-            'This area has used all its AI follow-up practices. Add a task yourself or close '
-            'the area from the plan after talking with the student.',
-            'warning',
-        )
-
-    if plan_entry is not None:
-        db.session.flush()
-        lcdp_cycle.refresh_cycle_for_plan(plan_entry.plan)
+    _apply_teacher_review(evaluation, decision, mastery, teacher_feedback, window_id,
+                          was_auto_applied, ai_outcome)
     db.session.commit()
-    if needs_followup and submission:
-        try:
-            followup = _generate_followup_practice(
-                submission, evaluation, teacher_feedback, window_id,
-            )
-            if followup:
-                flash(f'Next practice task created: {followup.title}', 'success')
-        except Exception:
-            db.session.rollback()
-            current_app.logger.exception('LCDP follow-up practice generation failed for evaluation %s', evaluation.id)
-            flash('Review saved, but AI could not create the next practice. Please retry or add a task manually.', 'warning')
-        if plan_entry is not None:
-            lcdp_cycle.refresh_cycle_for_plan(BLCDPDevelopmentPlan.query.get(plan_entry.plan_id))
-            db.session.commit()
     write_audit(
         'blcdp_ai_evaluation_reviewed',
         'blcdp_evaluation',
@@ -2520,8 +2730,8 @@ def student_dashboard():
             BLCDPTaskAssignment, BLCDPTaskAssignment.id == BLCDPSubmission.assignment_id,
         ).filter(
             BLCDPTaskAssignment.plan_entry_id.in_(entry_ids or [-1]),
-            BLCDPEvaluation.status.in_(('approved', 'amended', 'revision_required')),
-        ).order_by(BLCDPEvaluation.reviewed_at.desc()).limit(3).all()
+            BLCDPEvaluation.status.in_(('approved', 'amended', 'revision_required', 'ai_applied')),
+        ).order_by(BLCDPEvaluation.created_at.desc()).limit(3).all()
         for evaluation in reviewed:
             try:
                 override = json.loads(evaluation.teacher_override_json or '{}')
@@ -2535,7 +2745,7 @@ def student_dashboard():
                 'task_title': assignment.task.title if assignment else 'Task',
                 'assignment_id': assignment.id if assignment else None,
                 'decision': evaluation.status,
-                'mastery': override.get('mastery'),
+                'mastery': override.get('mastery') or (override.get('ai_outcome') or {}).get('mastery'),
                 'teacher_feedback': override.get('feedback') or '',
                 'next_step': (
                     ai_feedback.get('further_practice') or ai_feedback.get('corrections') or ''
@@ -2582,10 +2792,9 @@ def teacher_dashboard():
     diagnostic_query = BLCDPDiagnosticAssignment.query.filter(
         or_(BLCDPDiagnosticAssignment.window_id == window_id, BLCDPDiagnosticAssignment.window_id.is_(None)),
     )
-    evaluations_query = BLCDPEvaluation.query.filter(
-        BLCDPEvaluation.status == 'provisional',
+    evaluations_query = lcdp_progression.pending_teacher_evaluations(BLCDPEvaluation.query.filter(
         or_(BLCDPEvaluation.window_id == window_id, BLCDPEvaluation.window_id.is_(None)),
-    )
+    ))
     if scope is not None:
         assignments_query = assignments_query.filter(BLCDPTaskAssignment.student_user_id.in_(scope))
         plans_query = plans_query.filter(BLCDPDevelopmentPlan.student_user_id.in_(scope))
@@ -2683,6 +2892,7 @@ def teacher_dashboard():
         cycle_rows=visible_rows,
         cycle_total=len(cycle_rows),
         cycle_waiting_count=waiting_count,
+        flagged_count=sum(1 for e in pending_evaluations if e.status == 'ai_applied'),
         cycle_show=show,
         cycle_stage_filter=stage_filter,
         cycle_stages=cycle_stages,
@@ -2843,6 +3053,13 @@ def generate_diagnostic_draft(assignment_id):
             stage_id=stage.id,
         ).all()
     }
+    law_mode = lcdp_guideline.is_law_framework(BLCDPFrameworkVersion.query.get(framework_version_id))
+    if law_mode:
+        # Only the skills this level tests.
+        subcompetencies = [sub for sub in subcompetencies if sub.id in stage_mappings]
+        if not subcompetencies:
+            flash('This educational level has no skills to test.', 'danger')
+            return redirect(url_for('blcdp.teacher_dashboard'))
 
     assignment.status = 'generating'
     assignment.generation_error = None
@@ -2863,10 +3080,100 @@ def generate_diagnostic_draft(assignment_id):
                 stage_mappings[sub.id].stage_descriptor or ''
                 if sub.id in stage_mappings else ''
             ),
+            'answer_structure': lcdp_guideline.structure_for(sub.code, stage.code),
         }
         for sub in subcompetencies
     ]
     subcompetency_codes = [item['code'] for item in competency_context]
+    if law_mode:
+        system_prompt, user_prompt = _law_diagnostic_prompts(stage, competency_context, assessment_code)
+    else:
+        system_prompt, user_prompt = _general_diagnostic_prompts(stage, competency_context, assessment_code)
+    try:
+        result = generate_outline_json_with_meta(
+            system_prompt,
+            user_prompt,
+            max_tokens=9000 if law_mode else 5000,
+            max_retries=1,
+        )
+        if not isinstance(result, dict):
+            raise ValueError('AI generation returned an invalid response.')
+        payload = _parse_ai_json_object(result.get('text') or '')
+        if law_mode:
+            generated = _validate_ai_law_diagnostic(
+                payload,
+                {row['code']: row['answer_structure'] for row in competency_context},
+                stage.code,
+            )
+        else:
+            generated = _validate_ai_diagnostic(payload, subcompetency_codes)
+        assessment = BLCDPAssessment.query.get(assessment_id)
+        assignment = BLCDPDiagnosticAssignment.query.get(assignment_id)
+        subcompetencies = BLCDPSubCompetency.query.filter(
+            BLCDPSubCompetency.framework_version_id == framework_version_id,
+            BLCDPSubCompetency.code.in_(subcompetency_codes),
+            BLCDPSubCompetency.is_active.is_(True),
+        ).order_by(BLCDPSubCompetency.sort_order.asc(), BLCDPSubCompetency.id.asc()).all()
+        if assessment is None or assignment is None or len(subcompetencies) != len(subcompetency_codes):
+            raise ValueError('The assigned diagnostic or its competencies are no longer available.')
+        BLCDPAssessmentItem.query.filter_by(assessment_id=assessment_id).delete(
+            synchronize_session=False,
+        )
+        assessment.title = generated['title']
+        assessment.instructions = generated['instructions']
+        assessment.ai_provider = result.get('provider')
+        assessment.ai_model_name = result.get('model_name')
+        if law_mode:
+            by_code = {sub.code: sub for sub in subcompetencies}
+            ordered = [(by_code[item['subcompetency_code']], item) for item in generated['items']]
+        else:
+            ordered = [(sub, generated['items'][sub.code]) for sub in subcompetencies]
+        for sort_order, (subcompetency, item_data) in enumerate(ordered, start=1):
+            db.session.add(BLCDPAssessmentItem(
+                window_id=window_id,
+                framework_version_id=framework_version_id,
+                assessment_id=assessment_id,
+                subcompetency_id=subcompetency.id,
+                code=f'q-{sort_order:02d}',
+                item_type=item_data['item_type'],
+                prompt=item_data['prompt'],
+                prompt_bn=item_data['prompt_bn'],
+                options_json=item_data['options_json'],
+                correct_answer=item_data['correct_answer'],
+                rubric_json=item_data['rubric_json'],
+                max_score=item_data.get('max_score', 1),
+                sort_order=sort_order,
+                is_active=True,
+            ))
+        assignment.status = 'review'
+        assignment.generation_error = None
+        db.session.commit()
+    except (AIClientError, ValueError, TypeError) as exc:
+        db.session.rollback()
+        assignment = BLCDPDiagnosticAssignment.query.get(assignment_id)
+        if assignment is not None:
+            assignment.status = 'generation_failed'
+            assignment.generation_error = str(exc)[:1000]
+            db.session.commit()
+        flash(f'AI test generation failed: {exc}', 'danger')
+        return redirect(url_for('blcdp.teacher_dashboard'))
+    write_audit(
+        'blcdp_diagnostic_test_generated',
+        'blcdp_assessment',
+        str(assessment.id),
+        after={
+            'student_user_id': student_user_id,
+            'provider': assessment.ai_provider,
+            'model_name': assessment.ai_model_name,
+            'item_count': len(generated['items']),
+        },
+    )
+    flash('AI diagnostic draft generated. Review it before assigning it to the student.', 'success')
+    return redirect(url_for('blcdp.review_diagnostic_draft', assignment_id=assignment.id))
+
+
+def _general_diagnostic_prompts(stage, competency_context, assessment_code):
+    """The original framework's diagnostic: one item per competency."""
     system_prompt = (
         'You are an educational assessment designer. Create a fair, age-appropriate diagnostic '
         'for formative learning, not high-stakes selection. Return valid JSON only. Do not '
@@ -2891,79 +3198,155 @@ def generate_diagnostic_draft(assignment_id):
         '"correct_answer":"A"} or {"subcompetency_code":"...","item_type":"short_text",'
         '"prompt":"...","prompt_bn":"... or null","teacher_review_guidance":"..."}]}'
     )
-    try:
-        result = generate_outline_json_with_meta(
-            system_prompt,
-            user_prompt,
-            max_tokens=5000,
-            max_retries=1,
-        )
-        if not isinstance(result, dict):
-            raise ValueError('AI generation returned an invalid response.')
-        generated = _validate_ai_diagnostic(
-            _parse_ai_json_object(result.get('text') or ''),
-            subcompetency_codes,
-        )
-        assessment = BLCDPAssessment.query.get(assessment_id)
-        assignment = BLCDPDiagnosticAssignment.query.get(assignment_id)
-        subcompetencies = BLCDPSubCompetency.query.filter(
-            BLCDPSubCompetency.framework_version_id == framework_version_id,
-            BLCDPSubCompetency.code.in_(subcompetency_codes),
-            BLCDPSubCompetency.is_active.is_(True),
-        ).order_by(BLCDPSubCompetency.sort_order.asc(), BLCDPSubCompetency.id.asc()).all()
-        if assessment is None or assignment is None or len(subcompetencies) != len(subcompetency_codes):
-            raise ValueError('The assigned diagnostic or its competencies are no longer available.')
-        BLCDPAssessmentItem.query.filter_by(assessment_id=assessment_id).delete(
-            synchronize_session=False,
-        )
-        assessment.title = generated['title']
-        assessment.instructions = generated['instructions']
-        assessment.ai_provider = result.get('provider')
-        assessment.ai_model_name = result.get('model_name')
-        for sort_order, subcompetency in enumerate(subcompetencies, start=1):
-            item_data = generated['items'][subcompetency.code]
-            db.session.add(BLCDPAssessmentItem(
-                window_id=window_id,
-                framework_version_id=framework_version_id,
-                assessment_id=assessment_id,
-                subcompetency_id=subcompetency.id,
-                code=f'q-{sort_order:02d}',
-                item_type=item_data['item_type'],
-                prompt=item_data['prompt'],
-                prompt_bn=item_data['prompt_bn'],
-                options_json=item_data['options_json'],
-                correct_answer=item_data['correct_answer'],
-                rubric_json=item_data['rubric_json'],
-                max_score=1,
-                sort_order=sort_order,
-                is_active=True,
-            ))
-        assignment.status = 'review'
-        assignment.generation_error = None
-        db.session.commit()
-    except (AIClientError, ValueError, TypeError) as exc:
-        db.session.rollback()
-        assignment = BLCDPDiagnosticAssignment.query.get(assignment_id)
-        if assignment is not None:
-            assignment.status = 'generation_failed'
-            assignment.generation_error = str(exc)[:1000]
-            db.session.commit()
-        flash(f'AI test generation failed: {exc}', 'danger')
-        return redirect(url_for('blcdp.teacher_dashboard'))
+    return system_prompt, user_prompt
 
-    write_audit(
-        'blcdp_diagnostic_test_generated',
-        'blcdp_assessment',
-        str(assessment.id),
-        after={
-            'student_user_id': student_user_id,
-            'provider': assessment.ai_provider,
-            'model_name': assessment.ai_model_name,
-            'item_count': len(generated['items']),
-        },
+
+def _law_diagnostic_prompts(stage, competency_context, assessment_code):
+    """Law framework diagnostic: two items per skill, built on the Answer Guideline."""
+    profile = lcdp_guideline.LEVEL_PROFILE.get(stage.code, {})
+    bloom = profile.get('bloom', ('understand', 'apply'))
+    target = lcdp_guideline.target_bloom(stage.code)
+    system_prompt = (
+        'You are a legal-education assessment designer at a law school that follows an OBE answer '
+        'guideline. Create a fair diagnostic for formative learning, not for grades. Write in clear '
+        'English. Return valid JSON only. Do not include personally identifying information or '
+        'assume facts about the student.'
     )
-    flash('AI diagnostic draft generated. Review it before assigning it to the student.', 'success')
-    return redirect(url_for('blcdp.review_diagnostic_draft', assignment_id=assignment.id))
+    skills = [
+        {
+            'subcompetency_code': row['code'],
+            'name': row['name'],
+            'description': row['description'],
+            'emphasis': row['stage_emphasis'],
+            'expected_at_this_level': row['stage_descriptor'],
+            'answer_structure': row['answer_structure'],
+        }
+        for row in competency_context
+    ]
+    user_prompt = (
+        f'Target educational level: {stage.name} ({stage.code}). {stage.description or ""}\n'
+        f'{lcdp_guideline.brief(stage=stage.code)}\n\n'
+        'Create one individually generated diagnostic test that takes 45-60 minutes in total. '
+        'For EACH skill below write exactly TWO items:\n'
+        f'1. role "quick": checks the basics at Bloom level {bloom[0]}. Either multiple_choice '
+        '(exactly four distinct options, correct_answer A, B, C or D) or a 1-2 line short_text '
+        'with teacher_review_guidance. Worth 1 mark.\n'
+        f'2. role "applied": a short_text written task at Bloom level "{target}" that starts with '
+        'an action verb of that level and is answered in the skill\'s answer_structure (for IRAC '
+        'or CREAC give a short fact pattern; for argumentative give a debatable proposition). It '
+        'must be answerable in 5-8 minutes. Give teacher_review_guidance and model_answer_outline '
+        '(the points a good answer makes, part by part of the structure). Worth 4 marks.\n'
+        'Where law is needed, use Bangladesh or general common-law context, and name a real '
+        'provision or case only when you are sure it exists. Questions must be distinct, specific '
+        'and suitable for formative feedback. Keep every subcompetency_code exactly.\n\n'
+        f'Unique draft variation key: {assessment_code}\n'
+        f'Skills: {json.dumps(skills, ensure_ascii=False)}\n\n'
+        'Return this JSON shape: {"title":"...","instructions":"...","items":['
+        '{"subcompetency_code":"...","role":"quick","item_type":"multiple_choice",'
+        '"bloom_level":"remember","prompt":"...","options":["...","...","...","..."],"correct_answer":"A"},'
+        '{"subcompetency_code":"...","role":"applied","item_type":"short_text","bloom_level":"apply",'
+        '"action_verb":"Apply","answer_structure":"irac","prompt":"...",'
+        '"teacher_review_guidance":"...","model_answer_outline":"..."}]}'
+    )
+    return system_prompt, user_prompt
+
+
+def _mc_options(item):
+    options = item.get('options')
+    if not isinstance(options, list) or len(options) != 4:
+        raise ValueError('Each multiple-choice item must have four options.')
+    normalized = []
+    for key, option in zip(('A', 'B', 'C', 'D'), options):
+        option_text = option.get('text') if isinstance(option, dict) else option
+        normalized.append({'key': key, 'text': _generated_text(option_text, 'answer option', 1000)})
+    if len({option['text'].casefold() for option in normalized}) != 4:
+        raise ValueError('Multiple-choice answer options must be distinct.')
+    correct_answer = item.get('correct_answer')
+    if correct_answer not in ('A', 'B', 'C', 'D'):
+        raise ValueError('A multiple-choice item must have a valid answer key.')
+    return normalized, correct_answer
+
+
+def _validate_ai_law_diagnostic(payload, skills, stage_code):
+    """Two items per skill: a 1-mark quick check and a 4-mark applied answer in a guideline structure.
+
+    ``skills`` maps each subcompetency code to its answer structure at this level.
+    Returns {'title', 'instructions', 'items': [...]}, quick checks first, then applied items.
+    """
+    title = _generated_text(payload.get('title'), 'test title', 200)
+    instructions = _generated_text(payload.get('instructions'), 'test instructions', 5000)
+    items = payload.get('items')
+    if not isinstance(items, list) or len(items) != 2 * len(skills):
+        raise ValueError('AI must create exactly two test items per skill.')
+    profile = lcdp_guideline.LEVEL_PROFILE.get(stage_code, {})
+    level_bloom = profile.get('bloom', lcdp_guideline.BLOOM_ORDER)
+    target = lcdp_guideline.target_bloom(stage_code)
+    seen = {}
+    quick_items, applied_items = [], []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError('AI returned an invalid test item.')
+        code = item.get('subcompetency_code')
+        role = item.get('role')
+        if code not in skills or role not in ('quick', 'applied') or role in seen.setdefault(code, set()):
+            raise ValueError('Each skill needs exactly one quick and one applied item.')
+        seen[code].add(role)
+        prompt = _generated_text(item.get('prompt'), 'question prompt', 5000)
+        bloom_level = item.get('bloom_level')
+        if bloom_level not in lcdp_guideline.BLOOM_ORDER:
+            bloom_level = level_bloom[0] if role == 'quick' else target
+        rubric = {'role': role, 'bloom_level': bloom_level}
+        options_json, correct_answer = None, None
+        if role == 'quick':
+            item_type = item.get('item_type')
+            if item_type == 'multiple_choice':
+                options, correct_answer = _mc_options(item)
+                options_json = json.dumps(options, ensure_ascii=False)
+            elif item_type == 'short_text':
+                rubric['teacher_review_guidance'] = _generated_text(
+                    item.get('teacher_review_guidance'), 'teacher review guidance', 2000)
+            else:
+                raise ValueError('AI returned an unsupported question type.')
+            max_score = 1
+        else:
+            if item.get('item_type') != 'short_text':
+                raise ValueError('An applied item must be a written answer.')
+            item_type = 'short_text'
+            structure = item.get('answer_structure')
+            if structure not in lcdp_guideline.STRUCTURES:
+                structure = skills[code]
+            outline = item.get('model_answer_outline')
+            if isinstance(outline, list):
+                outline = '\n'.join(str(point) for point in outline)
+            verb = item.get('action_verb')
+            rubric.update({
+                'answer_structure': structure,
+                'action_verb': (
+                    verb.strip()[:40] if isinstance(verb, str) and verb.strip()
+                    else lcdp_guideline.BLOOM[bloom_level]['verbs'][0]
+                ),
+                'teacher_review_guidance': _generated_text(
+                    item.get('teacher_review_guidance'), 'teacher review guidance', 2000),
+                'model_answer_outline': _generated_text(outline, 'model answer outline', 3000),
+            })
+            max_score = 4
+        row = {
+            'subcompetency_code': code,
+            'item_type': item_type,
+            'prompt': prompt,
+            'prompt_bn': None,
+            'options_json': options_json,
+            'correct_answer': correct_answer,
+            'rubric_json': json.dumps(rubric, ensure_ascii=False),
+            'max_score': max_score,
+        }
+        (quick_items if role == 'quick' else applied_items).append(row)
+    if set(seen) != set(skills) or any(len(roles) != 2 for roles in seen.values()):
+        raise ValueError('AI test must cover every skill with two items.')
+    order = {code: index for index, code in enumerate(skills)}
+    quick_items.sort(key=lambda row: order[row['subcompetency_code']])
+    applied_items.sort(key=lambda row: order[row['subcompetency_code']])
+    return {'title': title, 'instructions': instructions, 'items': quick_items + applied_items}
 
 
 @blcdp_bp.route('/teacher/diagnostic-assignments/<int:assignment_id>/review', methods=['GET', 'POST'])
@@ -3019,6 +3402,8 @@ def review_diagnostic_draft(assignment_id):
     for item in items:
         item.options_list = json.loads(item.options_json or '[]')
         item.rubric_data = json.loads(item.rubric_json or '{}')
+        structure = item.rubric_data.get('answer_structure') if isinstance(item.rubric_data, dict) else None
+        item.structure_name = lcdp_guideline.STRUCTURES[structure]['name'] if structure in lcdp_guideline.STRUCTURES else None
     return render_template(
         'blcdp/teacher_review_diagnostic.html',
         assignment=assignment,
@@ -3036,8 +3421,10 @@ def assign_assessment():
 
     window_id = get_session_window_id()
     baseline_assessment = seed_phase_b_assessment(window_id=window_id)
+    # AI diagnostics use the law framework: each level tests its own legal skills.
+    law_framework = seed_law_framework(window_id=window_id)
     stages = BLCDPStage.query.filter(
-        BLCDPStage.framework_version_id == baseline_assessment.framework_version_id,
+        BLCDPStage.framework_version_id == law_framework.id,
         BLCDPStage.is_active.is_(True),
         or_(BLCDPStage.window_id == window_id, BLCDPStage.window_id.is_(None)),
     ).order_by(BLCDPStage.sort_order.asc(), BLCDPStage.id.asc()).all()
@@ -3109,7 +3496,7 @@ def assign_assessment():
             stage_id = request.form.get('stage_id', type=int)
             selected_stage = BLCDPStage.query.filter(
                 BLCDPStage.id == stage_id,
-                BLCDPStage.framework_version_id == baseline_assessment.framework_version_id,
+                BLCDPStage.framework_version_id == law_framework.id,
                 BLCDPStage.is_active.is_(True),
                 or_(BLCDPStage.window_id == window_id, BLCDPStage.window_id.is_(None)),
             ).first()
@@ -3147,7 +3534,7 @@ def assign_assessment():
             if test_mode == 'ai_personalized':
                 draft_assessment = BLCDPAssessment(
                     window_id=window_id,
-                    framework_version_id=base_assessment.framework_version_id,
+                    framework_version_id=law_framework.id,
                     generated_for_user_id=student_user.id,
                     code=f'ai-{student_user.id}-{uuid.uuid4().hex[:24]}',
                     title='Personalized BLCDP Diagnostic (AI draft)',
@@ -3217,7 +3604,30 @@ def assign_assessment():
         students=students,
         batches=batches,
         stages=stages,
+        level_profiles=_level_profiles_for(stages),
     )
+
+
+def _level_profiles_for(stages):
+    """What each level tests, for the assign page: {stage_id: {bloom, structures, skills}}."""
+    profiles = {}
+    for stage in stages:
+        profile = lcdp_guideline.LEVEL_PROFILE.get(stage.code)
+        if profile is None:
+            continue
+        profiles[stage.id] = {
+            'bloom': [level.title() for level in profile['bloom']],
+            'structures': [lcdp_guideline.STRUCTURES[code]['name'] for code in profile['structures']],
+            'skills': [
+                {
+                    'name': lcdp_guideline.SKILLS[code]['name'],
+                    'core': emphasis == 'core',
+                    'descriptor': descriptor,
+                }
+                for code, (emphasis, descriptor) in profile['skills'].items()
+            ],
+        }
+    return profiles
 
 
 @blcdp_bp.route('/teacher/attempts/<int:attempt_id>/create-plan', methods=['POST'])
@@ -3797,6 +4207,9 @@ def _purge_blcdp_student_records(student_user_id):
     ).delete(synchronize_session=False)
     db.session.query(BLCDPDiagnosticAssignment).filter_by(
         student_user_id=student_user_id
+    ).delete(synchronize_session=False)
+    db.session.query(BLCDPTutorMessage).filter(
+        BLCDPTutorMessage.assignment_id.in_(assignment_ids or [-1])
     ).delete(synchronize_session=False)
     db.session.query(BLCDPTaskAssignment).filter(
         BLCDPTaskAssignment.id.in_(assignment_ids or [-1])
@@ -4461,7 +4874,10 @@ def review_diagnostic_scores(attempt_id):
                 'disagreement_count': len(disagreements),
             },
         )
-        flash('Scores confirmed. The diagnosis is final; next, draft the development plan.', 'success')
+        if _auto_plan_for_attempt(attempt.id, window_id) is not None:
+            flash('Scores confirmed. AI drafted the plan and opened the first tasks.', 'success')
+        else:
+            flash('Scores confirmed. Draft the development plan from the cycle queue.', 'success')
         return redirect(url_for('blcdp.teacher_dashboard'))
 
     if not rows and (profile is None or profile.status != 'confirmed'):
@@ -4679,3 +5095,128 @@ def delete_plan_entry(plan_id, entry_id):
     if BLCDPDevelopmentPlan.query.get(plan_id):
         return redirect(url_for('blcdp.development_plan', plan_id=plan_id))
     return redirect(url_for('blcdp.teacher_dashboard'))
+
+
+# ---------------------------------------------------------------------------
+# AI tutor inside a task, and the teacher's review sample
+# ---------------------------------------------------------------------------
+
+TUTOR_PROMPTS = {
+    'hint': (
+        'You are a patient legal-skills tutor. The student asked for a hint. Never write the answer '
+        'or any part of it. Ask one or two guiding questions, or name the next step to think about, '
+        'based on the task, the answer structure it needs, the rubric and their draft. Keep it under '
+        '120 words. Reply in English.'
+    ),
+    'check': (
+        'You are a legal-skills tutor checking a draft before it is submitted. Do not score it and do '
+        'not rewrite it. For each rubric criterion (a part of the required answer structure) say in one '
+        'line what is working and what to improve, citing the guideline rule it misses, then give the '
+        'single most important next step. Keep it under 220 words. Reply in English.'
+    ),
+}
+TUTOR_LIMITS = {'hint': lcdp_cycle.HINT_LIMIT, 'check': lcdp_cycle.DRAFT_CHECK_LIMIT}
+
+
+def tutor_usage(assignment_id):
+    usage = {'hint': 0, 'check': 0}
+    for kind, in db.session.query(BLCDPTutorMessage.kind).filter_by(assignment_id=assignment_id, role='ai').all():
+        usage[kind] = usage.get(kind, 0) + 1
+    return usage
+
+
+@blcdp_bp.route('/tasks/<int:assignment_id>/tutor/<string:kind>', methods=['POST'])
+@login_required
+def task_tutor(assignment_id, kind):
+    if kind not in TUTOR_PROMPTS:
+        abort(404)
+    window_id = get_session_window_id()
+    assignment = BLCDPTaskAssignment.query.filter(
+        BLCDPTaskAssignment.id == assignment_id,
+        BLCDPTaskAssignment.student_user_id == current_user.id,
+        or_(BLCDPTaskAssignment.window_id == window_id, BLCDPTaskAssignment.window_id.is_(None)),
+    ).first()
+    if assignment is None:
+        flash('Task not found.', 'danger')
+        return redirect(url_for('blcdp.student_dashboard'))
+    back = url_for('blcdp.task_assignment', assignment_id=assignment.id) + '#tutor'
+    if assignment.status == 'completed':
+        flash('This task is already complete.', 'info')
+        return redirect(back)
+    draft = (request.form.get('text_content') or '').strip()[:20000]
+    if kind == 'check' and not draft:
+        flash('Write a draft first, then ask AI to check it.', 'warning')
+        return redirect(back)
+    if tutor_usage(assignment.id).get(kind, 0) >= TUTOR_LIMITS[kind]:
+        flash('You have used all the {} for this task.'.format('hints' if kind == 'hint' else 'draft checks'), 'warning')
+        return redirect(back)
+
+    task = assignment.task
+    rubric = rubric_for_task(task, window_id)
+    criteria = BLCDPRubricCriterion.query.filter_by(rubric_id=rubric.id).order_by(
+        BLCDPRubricCriterion.sort_order.asc()).all() if rubric else []
+    earlier = BLCDPTutorMessage.query.filter_by(assignment_id=assignment.id, role='ai').order_by(
+        BLCDPTutorMessage.id.asc()).all()
+    prompt = (
+        f'Task: {task.title}\nInstructions: {task.instructions}\n'
+        f'Learning objective: {task.learning_objective or ""}\n'
+        + (f'{lcdp_guideline.brief(structure=task.answer_structure)}\n' if task.answer_structure else '')
+        + 'Rubric:\n' + '\n'.join(f'- {c.title}: {c.description}' for c in criteria) + '\n'
+        + ('Earlier tutor replies:\n' + '\n'.join(m.content[:500] for m in earlier[-3:]) + '\n' if earlier else '')
+        + f'Student draft:\n{draft or "(nothing written yet)"}\n\n'
+        'Return JSON only: {"reply":"..."}'
+    )
+    db.session.add(BLCDPTutorMessage(
+        window_id=window_id, assignment_id=assignment.id, kind=kind, role='student',
+        content=draft or '(asked for a hint before writing)',
+    ))
+    try:
+        from utils.ai.client import generate_outline_json_with_meta
+
+        result = generate_outline_json_with_meta(TUTOR_PROMPTS[kind], prompt, max_tokens=900, max_retries=1)
+        data = _parse_ai_json_object(result.get('text') or '')
+        reply = data.get('reply') if isinstance(data, dict) else None
+        if not isinstance(reply, str) or not reply.strip():
+            raise ValueError('empty tutor reply')
+    except Exception:  # noqa: BLE001
+        db.session.rollback()
+        current_app.logger.exception('LCDP tutor failed for assignment %s', assignment.id)
+        flash('The AI tutor is not available right now. Please try again in a moment.', 'warning')
+        return redirect(back)
+    db.session.add(BLCDPTutorMessage(
+        window_id=window_id, assignment_id=assignment.id, kind=kind, role='ai', content=reply.strip()[:4000],
+    ))
+    if assignment.status == 'assigned':
+        assignment.status = 'in_progress'
+        assignment.started_at = datetime.utcnow()
+    db.session.commit()
+    return redirect(back)
+
+
+@blcdp_bp.route('/teacher/review-sample')
+@login_required
+def review_sample():
+    if not _blcdp_teacher_allowed():
+        abort(403)
+    window_id = get_session_window_id()
+    query = BLCDPEvaluation.query.filter(
+        BLCDPEvaluation.flag_reason.isnot(None),
+        BLCDPEvaluation.reviewed_at.is_(None),
+        BLCDPEvaluation.status == 'ai_applied',
+        or_(BLCDPEvaluation.window_id == window_id, BLCDPEvaluation.window_id.is_(None)),
+    )
+    scope = _blcdp_teacher_student_ids()
+    rows = []
+    for evaluation in query.order_by(BLCDPEvaluation.created_at.asc()).all():
+        version, submission, assignment, entry = lcdp_progression._context(evaluation)
+        if assignment is None or (scope is not None and assignment.student_user_id not in scope):
+            continue
+        outcome = lcdp_progression.stored_outcome(evaluation)
+        rows.append({
+            'evaluation': evaluation,
+            'assignment': assignment,
+            'mastery': outcome.get('mastery'),
+            'note': outcome.get('note'),
+            'hints': tutor_usage(assignment.id),
+        })
+    return render_template('blcdp/teacher_review_sample.html', rows=rows)

@@ -39,8 +39,33 @@
       </div>
     </section>
 
+    {% if level_matrix %}
+    <section class="mb-4">
+      <h2 class="h5">Which skills each level tests</h2>
+      <div class="table-responsive">
+        <table class="table table-sm table-bordered align-middle">
+          <thead><tr><th>Skill</th>{% for stage in stages %}<th class="text-center">{{ stage.name }}</th>{% endfor %}</tr></thead>
+          <tbody>
+            {% for row in level_matrix.rows %}
+              <tr>
+                <td>{{ row.name }}</td>
+                {% for cell in row.cells %}
+                  <td class="text-center" {% if cell %}title="{{ cell.descriptor }}"{% endif %}>
+                    {% if cell %}<span class="badge {% if cell.core %}text-bg-primary{% else %}text-bg-light{% endif %}">{{ 'core' if cell.core else 'supporting' }}</span>{% endif %}
+                  </td>
+                {% endfor %}
+              </tr>
+            {% endfor %}
+            <tr class="table-light"><td><strong>Bloom levels</strong></td>{% for bloom in level_matrix.bloom %}<td class="text-center small">{{ bloom }}</td>{% endfor %}</tr>
+            <tr class="table-light"><td><strong>Answer structures</strong></td>{% for structures in level_matrix.structures %}<td class="text-center small">{{ structures }}</td>{% endfor %}</tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
     <section>
-      <h2 class="h5">MVP competency domains</h2>
+      <h2 class="h5">Competency domains</h2>
       {% for domain in domains %}
         <div class="card mb-3">
           <div class="card-body">

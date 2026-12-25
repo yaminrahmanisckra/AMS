@@ -35,25 +35,25 @@
             <a class="btn btn-primary" href="{{ url_for('blcdp.take_assessment', attempt_id=da.attempt_id) }}">Continue test</a>
           </div>
         {% elif journey.status in ('scoring', 'score_review') %}
-          Your answers are being scored by AI and checked by your teacher.
+          Your answers are being scored. Your plan will appear here soon.
         {% elif journey.status in ('plan_drafting', 'plan_review') %}
-          Your teacher is preparing your personal development plan from your results.
+          Your personal development plan is being prepared from your results.
         {% elif journey.status == 'tasks_in_progress' %}
           {% if open_tasks %}
             <ul class="list-unstyled mb-0">
               {% for assignment in open_tasks[:3] %}
                 <li class="d-flex flex-wrap justify-content-between align-items-center gap-2 {{ 'border-top pt-2 mt-2' if not loop.first }}">
                   <span>
-                    <strong>{{ assignment.task.title }}</strong>
+                    {% if assignment.task.code and assignment.task.code.startswith('check-') %}<span class="badge bg-primary me-1">Mastery check</span>{% endif %}<strong>{{ assignment.task.title }}</strong>
                     <span class="small text-muted d-block">{{ assignment.task.subcompetency.name if assignment.task.subcompetency else '' }} · {{ assignment.task.estimated_minutes }} min{% if assignment.due_at %} · due {{ assignment.due_at.strftime('%d %b') }}{% endif %}
-                      {% if assignment.status == 'submitted' %} · <span class="text-success">submitted, waiting for review</span>{% elif assignment.status == 'revision_required' %} · <span class="text-danger">revise and resubmit</span>{% endif %}</span>
+                      {% if assignment.status == 'submitted' %} · <span class="text-success">submitted, AI is reviewing it</span>{% elif assignment.status == 'revision_required' %} · <span class="text-danger">revise and resubmit</span>{% endif %}</span>
                   </span>
                   <a class="btn btn-sm {{ 'btn-outline-primary' if assignment.status == 'submitted' else 'btn-primary' }}" href="{{ url_for('blcdp.task_assignment', assignment_id=assignment.id) }}">Open</a>
                 </li>
               {% endfor %}
             </ul>
           {% else %}
-            Your teacher is reviewing your work and choosing your next task.
+            Your work is being reviewed; your next step appears here soon.
           {% endif %}
         {% elif journey.status == 'completed' %}
           Well done — this round is complete. Your teacher will start the next round to check your progress.
@@ -68,12 +68,19 @@
             <li class="d-flex justify-content-between align-items-center border-bottom py-2">
               <span>{{ row.name }}</span>
               <span class="small">{{ row.done }}/{{ row.total }} tasks
-                {% if row.met %}<span class="badge bg-success ms-1">Mastered</span>{% endif %}</span>
+                {% if row.met %}<span class="badge bg-success ms-1">Mastered</span>{% elif row.passed_practice %}<span class="badge bg-primary ms-1">Mastery check next</span>{% endif %}</span>
             </li>
           {% endfor %}
         </ul>
         <a class="small" href="{{ url_for('blcdp.development_plan', plan_id=cycle.plan_id) }}">See the whole plan</a>
       {% endif %}
+
+      <div class="d-flex flex-wrap gap-2 mt-3">
+        {% if cycle.attempt_id %}
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.attempt_report_pdf', attempt_id=cycle.attempt_id) }}"><i class="fas fa-file-pdf me-1"></i>Download test report (PDF)</a>
+        {% endif %}
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('blcdp.my_progress_pdf') }}"><i class="fas fa-chart-line me-1"></i>Download progress report (PDF)</a>
+      </div>
 
       {% if recent_feedback %}
         <h3 class="h6 mt-4">Recent feedback</h3>
