@@ -98,6 +98,42 @@
                     {% endif %}
                 </div>
             </form>
+
+            {% set student_ids = students|map(attribute='id')|list %}
+            {% if selected_student_id in student_ids %}
+            {% set position = student_ids.index(selected_student_id) %}
+            {% set previous_student = students[position - 1] if position > 0 else none %}
+            {% set next_student = students[position + 1] if position + 1 < students|length else none %}
+            <nav class="d-flex justify-content-between align-items-center gap-2 mt-3" aria-label="Student navigation">
+                {% if previous_student %}
+                <a href="{{ url_for('result_management.student_wise_result', session_id=session.id, student_id=previous_student.id) }}"
+                   class="btn btn-outline-primary rounded-pill px-3" rel="prev"
+                   title="{{ previous_student.name }} ({{ previous_student.student_id }})">
+                    <i class="fas fa-chevron-left me-2" aria-hidden="true"></i>Previous
+                    <span class="d-none d-md-inline small opacity-75 ms-1">{{ previous_student.student_id }}</span>
+                </a>
+                {% else %}
+                <button type="button" class="btn btn-outline-secondary rounded-pill px-3" disabled>
+                    <i class="fas fa-chevron-left me-2" aria-hidden="true"></i>Previous
+                </button>
+                {% endif %}
+
+                <span class="text-muted small text-nowrap">{{ position + 1 }} / {{ students|length }}</span>
+
+                {% if next_student %}
+                <a href="{{ url_for('result_management.student_wise_result', session_id=session.id, student_id=next_student.id) }}"
+                   class="btn btn-outline-primary rounded-pill px-3" rel="next"
+                   title="{{ next_student.name }} ({{ next_student.student_id }})">
+                    <span class="d-none d-md-inline small opacity-75 me-1">{{ next_student.student_id }}</span>
+                    Next<i class="fas fa-chevron-right ms-2" aria-hidden="true"></i>
+                </a>
+                {% else %}
+                <button type="button" class="btn btn-outline-secondary rounded-pill px-3" disabled>
+                    Next<i class="fas fa-chevron-right ms-2" aria-hidden="true"></i>
+                </button>
+                {% endif %}
+            </nav>
+            {% endif %}
         </div>
     </div>
 

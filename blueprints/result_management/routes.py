@@ -2,7 +2,10 @@ from flask import Blueprint, render_template, redirect, url_for, flash, request,
 from utils.public_errors import api_error, flash_exception, report_exception
 from werkzeug.exceptions import HTTPException
 from flask_login import login_required, current_user
-from utils.academic_rules import assessment_cfg, calculate_grade as tenant_calculate_grade
+from decimal import Decimal, ROUND_HALF_UP
+from sqlalchemy import and_, or_, true
+from utils.academic_rules import assessment_cfg, calculate_grade as tenant_calculate_grade, result_split
+from utils.tenant import current_tenant
 from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak, Frame, PageTemplate
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -185,11 +188,16 @@ _RESULT_REGISTRATION_STATUSES = ('finalized', 'pending', 'archived')
 def _registration_matches_result_session(reg, session):
     if not _sessions_match(reg.academic_session, session.name):
         return False
-    if session.year and not _years_match(reg.year, session.year):
-        return False
-    if session.term and not _terms_match(reg.term, session.term):
-        return False
-    return True
+    # year/term is the student's running semester, source_year/source_term the
+    # course's own semester. A retake may differ, so either pair counts.
+    return any(
+        (not session.year or _years_match(year, session.year))
+        and (not session.term or _terms_match(term, session.term))
+        for year, term in (
+            (reg.year, reg.term),
+            (reg.source_year or reg.year, reg.source_term or reg.term),
+        )
+    )
 
 
 def _registered_student_profile_ids_for_result_session(session):
@@ -237,6 +245,55 @@ def _ensure_rstudents_from_course_registrations(session):
         db.session.bulk_save_objects(to_add)
         db.session.commit()
     return public_ids, len(to_add)
+
+
+def _repair_prefixless_students(session):
+    """Give PG students saved under a bare number their real ID and name.
+
+    Earlier syncs saved 'LLM 242812' as '242812', sometimes with the name of the UG
+    student who has that number. Marks stay on the same row.
+    """
+    if _canonical_year_label(session.year) != 'llm':
+        return 0
+    rstudents = RStudent.query.filter_by(session_id=session.id).all()
+    taken = {rs.student_id for rs in rstudents}
+    bare = [
+        rs for rs in rstudents
+        if _normalize_student_public_id(rs.student_id).isdigit()
+    ]
+    if not bare:
+        return 0
+    registered = {
+        profile.student_id for profile in StudentProfile.query.filter(
+            StudentProfile.id.in_(list(_registered_student_profile_ids_for_result_session(session)))
+        ).all()
+    }
+    repaired = 0
+    for rs in bare:
+        if rs.student_id in registered:
+            continue
+        profile = _find_prefixed_student_profile(rs.student_id)
+        if not profile or profile.student_id in taken:
+            continue
+        rs.student_id = profile.student_id
+        rs.name = profile.name
+        taken.add(profile.student_id)
+        repaired += 1
+    if repaired:
+        db.session.commit()
+    return repaired
+
+
+def _prepare_result_students(session):
+    """Bring the student rows of a result session in line with Course Registration."""
+    if not session.year or not session.term:
+        return
+    try:
+        _repair_prefixless_students(session)
+        _ensure_rstudents_from_course_registrations(session)
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.error(f'Could not prepare students for result session: {exc}', exc_info=True)
 
 
 def _registered_rstudents_for_session(session):
@@ -358,14 +415,15 @@ def _get_attendance_marks_for_student(class_session, student_public_id):
     return None
 
 def _round_result_mark(value):
-    """Round a mark component to the nearest whole number."""
+    """Round a mark to the nearest whole number; exactly .5 always rounds up (12.5 -> 13)."""
     if value is None:
         return None
     try:
-        return float(round(float(value)))
-    except (TypeError, ValueError):
+        return float(Decimal(str(float(value))).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+    except (TypeError, ValueError, ArithmeticError):
         return None
 
+@result_management_bp.app_template_filter('result_mark')
 def _format_result_mark_for_display(value):
     """Format a mark value as a whole number for UI/PDF display."""
     rounded = _round_result_mark(value)
@@ -587,6 +645,149 @@ def _find_exam_entry_for_result_subject(result_session, subject):
         ).order_by(ExamPaperEvaluation.id.desc()).first()
     return None
 
+def _exam_entry_part_field(exam_entry):
+    """Return 'part_a' or 'part_b' for a single-part exam entry, otherwise None."""
+    section = str(getattr(exam_entry, 'section', None) or '').lower().strip()
+    if 'part a' in section or section == 'a' or section.startswith('a '):
+        return 'part_a'
+    if 'part b' in section or section == 'b' or section.startswith('b '):
+        return 'part_b'
+    return None
+
+def _exam_student_key(value):
+    """Student ID for matching exam sheets, where the PG prefix is often left out.
+
+    'LLM 240501', 'LLM-240501' and '240501' all give '240501'.
+    """
+    key = ''.join(_normalize_student_public_id(value).split())
+    labels = {'LLM', *(str(label).strip().upper() for label in current_tenant().pg_year_labels)}
+    for label in labels:
+        rest = key[len(label):].lstrip('-_/.') if label and key.startswith(label) else ''
+        if rest[:1].isdigit():
+            return rest
+    return key
+
+def _find_prefixed_student_profile(student_id):
+    """Find the one profile that has this number with a PG prefix, e.g. 'LLM 240501'."""
+    key = _exam_student_key(student_id)
+    if not key:
+        return None
+    matches = [
+        profile for profile in StudentProfile.query.filter(StudentProfile.student_id.like(f'%{key}')).all()
+        if _exam_student_key(profile.student_id) == key
+        and _normalize_student_public_id(profile.student_id) != key
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+def _find_student_profile_for_exam_id(student_id, exam_entry):
+    """Find the student profile for an ID typed on an exam sheet.
+
+    UG sheets need the exact ID. PG sheets may omit the prefix, so there a prefixed
+    ID wins over a UG student who has the same number.
+    """
+    exact = StudentProfile.query.filter_by(student_id=student_id).first()
+    is_pg = (
+        (exam_entry.program_level or '').strip().lower() == 'pg'
+        or _canonical_year_label(exam_entry.year) == 'llm'
+    )
+    if not is_pg:
+        return exact
+    return _find_prefixed_student_profile(student_id) or exact
+
+def _prefixless_duplicate_ids(session):
+    """RStudent.id values that only repeat a prefixed PG student under a bare number.
+
+    Earlier syncs saved exam sheet IDs typed without the prefix as separate students
+    ('262801' beside 'LLM 262801'). Students registered in this session are never included.
+    """
+    rstudents = RStudent.query.filter_by(session_id=session.id).all()
+    prefixed_keys = {
+        _exam_student_key(rs.student_id) for rs in rstudents
+        if _exam_student_key(rs.student_id) != ''.join(_normalize_student_public_id(rs.student_id).split())
+    }
+    suspects = [rs for rs in rstudents if _normalize_student_public_id(rs.student_id) in prefixed_keys]
+    if not suspects:
+        return []
+    registered = {
+        profile.student_id for profile in StudentProfile.query.filter(
+            StudentProfile.id.in_(list(_registered_student_profile_ids_for_result_session(session)))
+        ).all()
+    }
+    return [rs.id for rs in suspects if rs.student_id not in registered]
+
+def _find_rsession_for_exam_entry(exam_entry):
+    """Find the result session of an exam entry; year labels such as LLM and Fifth are equal."""
+    sessions = query_for_window(RSession).order_by(RSession.id).all()
+    exact = [
+        rs for rs in sessions
+        if (rs.name, rs.year, rs.term) == (exam_entry.academic_session, exam_entry.year, exam_entry.term)
+    ]
+    if exact:
+        return exact[0]
+    for rs in sessions:
+        if (
+            rs.year and exam_entry.year
+            and _sessions_match(rs.name, exam_entry.academic_session)
+            and _years_match(rs.year, exam_entry.year)
+            and _terms_match(rs.term, exam_entry.term)
+        ):
+            return rs
+    return None
+
+def _scrutiny_row_total(row):
+    """Return the rounded total shown on the scrutiny sheet, or None if no mark was entered."""
+    entered = []
+    for question_marks in (row.get('marks') or {}).values():
+        values = question_marks.values() if isinstance(question_marks, dict) else [question_marks]
+        entered.extend(v for v in values if v is not None and str(v).strip())
+    if not entered:
+        return None
+    total = _round_result_mark(row.get('total'))
+    if total is not None:
+        return total
+    # Older rows may have no saved total.
+    try:
+        return _round_result_mark(sum(float(v) for v in entered))
+    except (TypeError, ValueError):
+        return None
+
+def _scrutinized_part_totals(result_session, subject):
+    """Map each part to {student ID: rounded total} from exam entries whose scrutiny is complete."""
+    totals = {'part_a': {}, 'part_b': {}}
+    entries = query_for_window(ExamPaperEvaluation).filter(
+        ExamPaperEvaluation.course_code == subject.code,
+        ExamPaperEvaluation.is_external_subject.is_(False),
+        ExamPaperEvaluation.scrutinizer_invites.any(status='accepted', is_complete=True),
+    ).order_by(ExamPaperEvaluation.archived.asc(), ExamPaperEvaluation.id.desc()).all()
+    for entry in entries:
+        if not (
+            _sessions_match(entry.academic_session, result_session.name)
+            and _years_match(entry.year, result_session.year)
+            and _terms_match(entry.term, result_session.term)
+        ):
+            continue
+        field = _exam_entry_part_field(entry)
+        if not field or not entry.marks_data:
+            continue
+        try:
+            rows = json.loads(entry.marks_data).get('rows', [])
+        except (json.JSONDecodeError, AttributeError):
+            current_app.logger.error(f'Could not read marks data for exam entry {entry.id}')
+            continue
+        for row in rows:
+            student_key = _exam_student_key(row.get('student_id'))
+            total = _scrutiny_row_total(row)
+            if student_key and total is not None:
+                totals[field].setdefault(student_key, total)
+    return totals
+
+def _apply_scrutinized_part_totals(mark, student, part_totals):
+    """Copy the scrutiny totals to Part A and Part B exactly as shown there."""
+    student_key = _exam_student_key(student.student_id)
+    for field, by_student in part_totals.items():
+        if student_key in by_student:
+            setattr(mark, field, by_student[student_key])
+
 def _get_rstudent_or_404(student_id, session_id=None):
     """Load a result student only if the caller may access its parent session."""
     student = RStudent.query.get_or_404(student_id)
@@ -603,6 +804,21 @@ def _get_rsubject_or_404(subject_id, session_id=None):
         abort(404)
     return subject
 
+def _registration_semester_clause(year, term):
+    """Match a registration by its running semester or by the course's own semester."""
+    def pair(year_column, term_column):
+        clauses = []
+        if year:
+            clauses.append(year_column.in_(_year_registration_variants(year)))
+        if term:
+            clauses.append(term_column.in_(_term_registration_variants(term)))
+        return and_(true(), *clauses)
+
+    return or_(
+        pair(StudentCourseRegistration.year, StudentCourseRegistration.term),
+        pair(StudentCourseRegistration.source_year, StudentCourseRegistration.source_term),
+    )
+
 def _build_original_course_registration_filters(student_profile_ids, subject_code, session_name=None, year=None, term=None, statuses=None, window_id=None, result_session=None):
     """Build strict filters anchored to original course_code context only."""
     filters = [
@@ -616,18 +832,7 @@ def _build_original_course_registration_filters(student_profile_ids, subject_cod
         filters.append(StudentCourseRegistration.status == 'finalized')
     if session_name:
         filters.append(StudentCourseRegistration.academic_session == session_name)
-    if year:
-        year_variants = _year_registration_variants(year)
-        if len(year_variants) == 1:
-            filters.append(StudentCourseRegistration.year == year_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.year.in_(year_variants))
-    if term:
-        term_variants = _term_registration_variants(term)
-        if len(term_variants) == 1:
-            filters.append(StudentCourseRegistration.term == term_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.term.in_(term_variants))
+    filters.append(_registration_semester_clause(year, term))
     _append_registration_window_filter(filters, session=result_session, window_id=window_id)
     return filters
 
@@ -677,18 +882,7 @@ def _load_course_management_retake_lookup(session, subject_codes, rstudents):
     ]
     if session.name:
         filters.append(StudentCourseRegistration.academic_session == session.name)
-    if session.year:
-        year_variants = _year_registration_variants(session.year)
-        if len(year_variants) == 1:
-            filters.append(StudentCourseRegistration.year == year_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.year.in_(year_variants))
-    if session.term:
-        term_variants = _term_registration_variants(session.term)
-        if len(term_variants) == 1:
-            filters.append(StudentCourseRegistration.term == term_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.term.in_(term_variants))
+    filters.append(_registration_semester_clause(session.year, session.term))
 
     window_id = getattr(session, 'window_id', None)
     if window_id is None:
@@ -730,18 +924,7 @@ def _load_course_management_remark_lookup(session, subject_codes, rstudents):
     ]
     if session.name:
         filters.append(StudentCourseRegistration.academic_session == session.name)
-    if session.year:
-        year_variants = _year_registration_variants(session.year)
-        if len(year_variants) == 1:
-            filters.append(StudentCourseRegistration.year == year_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.year.in_(year_variants))
-    if session.term:
-        term_variants = _term_registration_variants(session.term)
-        if len(term_variants) == 1:
-            filters.append(StudentCourseRegistration.term == term_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.term.in_(term_variants))
+    filters.append(_registration_semester_clause(session.year, session.term))
 
     window_id = getattr(session, 'window_id', None)
     if window_id is None:
@@ -926,18 +1109,7 @@ def _course_management_session_registration_filters(session, profile_ids, subjec
     ]
     if session.name:
         filters.append(StudentCourseRegistration.academic_session == session.name)
-    if session.year:
-        year_variants = _year_registration_variants(session.year)
-        if len(year_variants) == 1:
-            filters.append(StudentCourseRegistration.year == year_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.year.in_(year_variants))
-    if session.term:
-        term_variants = _term_registration_variants(session.term)
-        if len(term_variants) == 1:
-            filters.append(StudentCourseRegistration.term == term_variants[0])
-        else:
-            filters.append(StudentCourseRegistration.term.in_(term_variants))
+    filters.append(_registration_semester_clause(session.year, session.term))
 
     window_id = getattr(session, 'window_id', None)
     if window_id is None:
@@ -1035,6 +1207,7 @@ def _get_registered_students_for_session(session_id):
         RSubject.session_id == session_id
     ).distinct().all()
     registered_ids.update(row[0] for row in mark_student_ids)
+    registered_ids.difference_update(_prefixless_duplicate_ids(session))
 
     if not registered_ids:
         return []
@@ -2057,6 +2230,7 @@ def refresh_marks(session_id):
     session = _get_rsession_or_404(session_id)
     if not _can_access_session(session):
         return jsonify({'success': False, 'message': 'You do not have access to this session.'}), 403
+    _prepare_result_students(session)
     """Refresh marks from Class Management and Exam Paper Evaluation"""
     try:
         subject_id = request.args.get('subject_id', type=int)
@@ -2114,6 +2288,7 @@ def refresh_marks(session_id):
         
         updated_count = 0
         error_count = 0
+        part_totals = _scrutinized_part_totals(session, selected_subject)
         
         for student in students:
             try:
@@ -2146,7 +2321,7 @@ def refresh_marks(session_id):
                                     
                                     exam_entry = _find_exam_entry_for_result_subject(session, selected_subject)
                                     
-                                    if exam_entry and exam_entry.marks_data:
+                                    if exam_entry and exam_entry.marks_data and not _exam_entry_part_field(exam_entry):
                                         try:
                                             exam_marks = json.loads(exam_entry.marks_data)
                                             questions = exam_marks.get('questions', [])
@@ -2176,10 +2351,10 @@ def refresh_marks(session_id):
                                                         if isinstance(question_marks, dict):
                                                             section_a_total = sum(float(v) for k, v in question_marks.items() if v and str(v).strip())
                                                             if section_a_total > 0:
-                                                                mark.part_a = min(25.0, section_a_total)
+                                                                mark.part_a = section_a_total
                                                                 section_a_found = True
                                                         elif isinstance(question_marks, (int, float)):
-                                                            mark.part_a = min(25.0, float(question_marks))
+                                                            mark.part_a = float(question_marks)
                                                             section_a_found = True
                                                     
                                                     elif ('section b' in question_label or 'part b' in question_label) and not section_b_found:
@@ -2187,10 +2362,10 @@ def refresh_marks(session_id):
                                                         if isinstance(question_marks, dict):
                                                             section_b_total = sum(float(v) for k, v in question_marks.items() if v and str(v).strip())
                                                             if section_b_total > 0:
-                                                                mark.part_b = min(25.0, section_b_total)
+                                                                mark.part_b = section_b_total
                                                                 section_b_found = True
                                                         elif isinstance(question_marks, (int, float)):
-                                                            mark.part_b = min(25.0, float(question_marks))
+                                                            mark.part_b = float(question_marks)
                                                             section_b_found = True
                                                 
                                                 # Alternative patterns
@@ -2202,13 +2377,13 @@ def refresh_marks(session_id):
                                                             if isinstance(question_data, dict):
                                                                 section_a_total = sum(float(v) for k, v in question_data.items() if v and str(v).strip())
                                                                 if section_a_total > 0:
-                                                                    mark.part_a = min(25.0, section_a_total)
+                                                                    mark.part_a = section_a_total
                                                                     section_a_found = True
                                                             elif isinstance(question_data, (int, float, str)):
                                                                 try:
                                                                     val = float(question_data)
                                                                     if val > 0:
-                                                                        mark.part_a = min(25.0, val)
+                                                                        mark.part_a = val
                                                                         section_a_found = True
                                                                 except (ValueError, TypeError):
                                                                     pass
@@ -2217,13 +2392,13 @@ def refresh_marks(session_id):
                                                             if isinstance(question_data, dict):
                                                                 section_b_total = sum(float(v) for k, v in question_data.items() if v and str(v).strip())
                                                                 if section_b_total > 0:
-                                                                    mark.part_b = min(25.0, section_b_total)
+                                                                    mark.part_b = section_b_total
                                                                     section_b_found = True
                                                             elif isinstance(question_data, (int, float, str)):
                                                                 try:
                                                                     val = float(question_data)
                                                                     if val > 0:
-                                                                        mark.part_b = min(25.0, val)
+                                                                        mark.part_b = val
                                                                         section_b_found = True
                                                                 except (ValueError, TypeError):
                                                                     pass
@@ -2252,6 +2427,7 @@ def refresh_marks(session_id):
                 # Calculate total_marks, grade_point, and grade_letter
                 try:
                     if selected_subject.subject_type in ('Theory', 'Theory (UG)', 'Theory (PG)'):
+                        _apply_scrutinized_part_totals(mark, student, part_totals)
                         _round_theory_component_marks(mark)
 
                     # Get is_retake status from Course Management registration remarks.
@@ -2406,11 +2582,7 @@ def clear_exam_marks_from_result_management(exam_entry_id):
         
         
         # Find the corresponding RSession
-        r_session = query_for_window(RSession).filter_by(
-            name=exam_entry.academic_session,
-            year=exam_entry.year,
-            term=exam_entry.term
-        ).first()
+        r_session = _find_rsession_for_exam_entry(exam_entry)
         
         if not r_session:
             result['message'] = f'No Result Management session found for {exam_entry.academic_session} {exam_entry.year} {exam_entry.term}'
@@ -2511,15 +2683,7 @@ def sync_exam_marks_to_result_management(exam_entry_id):
             return result
         
         # Step 1: Find or create RSession
-        query = query_for_window(RSession).filter_by(
-            name=exam_entry.academic_session,
-            term=exam_entry.term
-        )
-        if exam_entry.year:
-            query = query.filter_by(year=exam_entry.year)
-        else:
-            query = query.filter(RSession.year.is_(None))
-        r_session = query.first()
+        r_session = _find_rsession_for_exam_entry(exam_entry)
         
         
         if not r_session:
@@ -2598,6 +2762,11 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                 if not student_id_str:
                     # Skip rows without student_id
                     continue
+
+                # The sheet may omit the PG prefix; use the registered student's full ID.
+                student_profile = _find_student_profile_for_exam_id(student_id_str, exam_entry)
+                if student_profile:
+                    student_id_str = student_profile.student_id
                 
                 
                 # Find or create RStudent
@@ -2609,7 +2778,6 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                 if not r_student:
                     # Try to get student name from Student model
                     student_name = 'Unknown Student'
-                    student_profile = StudentProfile.query.filter_by(student_id=student_id_str).first()
                     if student_profile:
                         student_name = student_profile.name
                     
@@ -2638,92 +2806,19 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                     )
                     db.session.add(r_mark)
                 
-                # CRITICAL: Store existing Part A/B marks before processing
-                # If this entry is for Part B, we should NOT overwrite existing Part A marks
-                # If this entry is for Part A, we should NOT overwrite existing Part B marks
-                existing_part_a = r_mark.part_a
-                existing_part_b = r_mark.part_b
-                
-                
                 # Extract Part A and Part B marks (reuse logic from refresh_marks)
                 marks_dict = row.get('marks', {})
                 section_a_found = False
                 section_b_found = False
                 
-                # First, check ExamPaperEvaluation.section field to determine Part A/B
-                # If section indicates Part A, all questions go to Part A
-                # If section indicates Part B, all questions go to Part B
-                section_field_assigned = False  # Track if section field assigned anything
-                if exam_entry.section:
-                    section_lower = str(exam_entry.section).lower().strip()
-                    
-                    
-                    # Use strict matching: check for "part a" or "parta" (not just 'a' which matches both A and B)
-                    if 'part a' in section_lower or section_lower == 'a' or section_lower.startswith('a '):
-                        # All questions in this entry are Part A marks
-                        part_a_total = 0.0
-                        for q_label in marks_dict.keys():
-                            q_marks = marks_dict.get(q_label, {})
-                            if isinstance(q_marks, dict):
-                                for part_key, part_value in q_marks.items():
-                                    try:
-                                        val = float(part_value) if part_value and str(part_value).strip() else 0.0
-                                        part_a_total += val
-                                    except (ValueError, TypeError):
-                                        pass
-                            elif isinstance(q_marks, (int, float, str)):
-                                try:
-                                    val = float(q_marks) if q_marks and str(q_marks).strip() else 0.0
-                                    part_a_total += val
-                                except (ValueError, TypeError):
-                                    pass
-                        if part_a_total > 0:
-                            r_mark.part_a = min(25.0, part_a_total)
-                            # CRITICAL: If Part A is assigned, ensure Part B is NOT overwritten (keep existing)
-                            # BUT: Only preserve if Part B was NOT set from a previous Part A sync
-                            # If existing Part A equals existing Part B, it might be from a wrong sync, so don't preserve
-                            if existing_part_b is not None and existing_part_a != existing_part_b:
-                                r_mark.part_b = existing_part_b
-                            else:
-                                # If Part A equals Part B, it was likely set incorrectly, so clear it
-                                r_mark.part_b = None
-                            section_a_found = True
-                            section_field_assigned = True
-                            
-                    # Use strict matching: check for "part b" or "partb" (not just 'b' which might match other things)
-                    elif 'part b' in section_lower or section_lower == 'b' or section_lower.startswith('b '):
-                        # All questions in this entry are Part B marks
-                        part_b_total = 0.0
-                        for q_label in marks_dict.keys():
-                            q_marks = marks_dict.get(q_label, {})
-                            if isinstance(q_marks, dict):
-                                for part_key, part_value in q_marks.items():
-                                    try:
-                                        val = float(part_value) if part_value and str(part_value).strip() else 0.0
-                                        part_b_total += val
-                                    except (ValueError, TypeError):
-                                        pass
-                            elif isinstance(q_marks, (int, float, str)):
-                                try:
-                                    val = float(q_marks) if q_marks and str(q_marks).strip() else 0.0
-                                    part_b_total += val
-                                except (ValueError, TypeError):
-                                    pass
-                        if part_b_total > 0:
-                            r_mark.part_b = min(25.0, part_b_total)
-                            # CRITICAL: If Part B is assigned, ensure Part A is NOT overwritten (keep existing)
-                            # BUT: Only preserve if Part A was NOT set from a previous Part B sync
-                            # If existing Part A equals existing Part B, it might be from a wrong sync, so don't preserve
-                            if existing_part_a is not None and existing_part_a != existing_part_b:
-                                r_mark.part_a = existing_part_a
-                            else:
-                                # If Part A equals Part B, it was likely set incorrectly, so clear it
-                                r_mark.part_a = None
-                            section_b_found = True
-                            section_field_assigned = True
-                            
-                
-                
+                # A single-part entry supplies its scrutiny total; the other part stays untouched.
+                part_field = _exam_entry_part_field(exam_entry)
+                section_field_assigned = part_field is not None
+                if part_field:
+                    scrutiny_total = _scrutiny_row_total(row)
+                    if scrutiny_total is not None:
+                        setattr(r_mark, part_field, scrutiny_total)
+
                 # Check question labels for Section A/B (ONLY if section field didn't assign anything)
                 # CRITICAL: Skip this entire section if section field already assigned Part A or Part B
                 if not section_field_assigned:
@@ -2735,10 +2830,10 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                             if isinstance(question_marks, dict):
                                 section_a_total = sum(float(v) for k, v in question_marks.items() if v and str(v).strip())
                                 if section_a_total > 0:
-                                    r_mark.part_a = min(25.0, section_a_total)
+                                    r_mark.part_a = section_a_total
                                     section_a_found = True
                             elif isinstance(question_marks, (int, float)):
-                                r_mark.part_a = min(25.0, float(question_marks))
+                                r_mark.part_a = float(question_marks)
                                 section_a_found = True
                         
                         elif ('section b' in question_label or 'part b' in question_label) and not section_b_found:
@@ -2746,10 +2841,10 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                             if isinstance(question_marks, dict):
                                 section_b_total = sum(float(v) for k, v in question_marks.items() if v and str(v).strip())
                                 if section_b_total > 0:
-                                    r_mark.part_b = min(25.0, section_b_total)
+                                    r_mark.part_b = section_b_total
                                     section_b_found = True
                             elif isinstance(question_marks, (int, float)):
-                                r_mark.part_b = min(25.0, float(question_marks))
+                                r_mark.part_b = float(question_marks)
                                 section_b_found = True
 
                 # Alternative patterns (only if section field didn't assign anything)
@@ -2762,13 +2857,13 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                             if isinstance(question_data, dict):
                                 section_a_total = sum(float(v) for k, v in question_data.items() if v and str(v).strip())
                                 if section_a_total > 0:
-                                    r_mark.part_a = min(25.0, section_a_total)
+                                    r_mark.part_a = section_a_total
                                     section_a_found = True
                             elif isinstance(question_data, (int, float, str)):
                                 try:
                                     val = float(question_data)
                                     if val > 0:
-                                        r_mark.part_a = min(25.0, val)
+                                        r_mark.part_a = val
                                         section_a_found = True
                                 except (ValueError, TypeError):
                                     pass
@@ -2777,13 +2872,13 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                             if isinstance(question_data, dict):
                                 section_b_total = sum(float(v) for k, v in question_data.items() if v and str(v).strip())
                                 if section_b_total > 0:
-                                    r_mark.part_b = min(25.0, section_b_total)
+                                    r_mark.part_b = section_b_total
                                     section_b_found = True
                             elif isinstance(question_data, (int, float, str)):
                                 try:
                                     val = float(question_data)
                                     if val > 0:
-                                        r_mark.part_b = min(25.0, val)
+                                        r_mark.part_b = val
                                         section_b_found = True
                                 except (ValueError, TypeError):
                                     pass
@@ -2800,8 +2895,8 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                         if total_marks_str:
                             try:
                                 total = float(total_marks_str)
-                                r_mark.part_a = min(25.0, total / 2)
-                                r_mark.part_b = min(25.0, total / 2)
+                                r_mark.part_a = total / 2
+                                r_mark.part_b = total / 2
                                 section_a_found = True
                                 section_b_found = True
                             except (ValueError, TypeError):
@@ -2853,10 +2948,10 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                                             pass
                             
                             if part_a_total > 0:
-                                r_mark.part_a = min(25.0, part_a_total)
+                                r_mark.part_a = part_a_total
                                 section_a_found = True
                             if part_b_total > 0:
-                                r_mark.part_b = min(25.0, part_b_total)
+                                r_mark.part_b = part_b_total
                                 section_b_found = True
                         except Exception as e:
                             current_app.logger.error(f'Error in 4-question split strategy: {str(e)}', exc_info=True)
@@ -2912,6 +3007,7 @@ def add_marks(session_id):
     if not _can_access_session(session):
         flash('You do not have access to this session.', 'danger')
         return redirect(url_for('result_management.index'))
+    _prepare_result_students(session)
     
     # Get all subjects for this session, ordered by code for consistent display
     subjects = RSubject.query.filter_by(session_id=session_id).order_by(RSubject.code).all()
@@ -3047,6 +3143,7 @@ def add_marks(session_id):
             current_app.logger.error(f'Error loading registration data: {str(e)}', exc_info=True)
         
         current_app.logger.debug(f'Result Management: Processing {len(students)} students for auto-populate')
+        part_totals = _scrutinized_part_totals(session, selected_subject)
         
         for student in students:
             mark = RMark.query.filter_by(student_id=student.id, subject_id=selected_subject.id).first()
@@ -3114,7 +3211,7 @@ def add_marks(session_id):
                                 # Find Exam Paper Evaluation entry for this course (window + session scoped)
                                 exam_entry = _find_exam_entry_for_result_subject(session, selected_subject)
                                 
-                                if exam_entry and exam_entry.marks_data:
+                                if exam_entry and exam_entry.marks_data and not _exam_entry_part_field(exam_entry):
                                     try:
                                         exam_marks = json.loads(exam_entry.marks_data)
                                         questions = exam_marks.get('questions', [])
@@ -3155,10 +3252,10 @@ def add_marks(session_id):
                                                             except (ValueError, TypeError):
                                                                 pass
                                                         if section_a_total > 0:
-                                                            mark.part_a = min(25.0, section_a_total)
+                                                            mark.part_a = section_a_total
                                                             section_a_found = True
                                                     elif isinstance(question_marks, (int, float)):
-                                                        mark.part_a = min(25.0, float(question_marks))
+                                                        mark.part_a = float(question_marks)
                                                         section_a_found = True
                                                 
                                                 elif ('section b' in question_label or 'part b' in question_label) and not section_b_found:
@@ -3174,10 +3271,10 @@ def add_marks(session_id):
                                                             except (ValueError, TypeError):
                                                                 pass
                                                         if section_b_total > 0:
-                                                            mark.part_b = min(25.0, section_b_total)
+                                                            mark.part_b = section_b_total
                                                             section_b_found = True
                                                     elif isinstance(question_marks, (int, float)):
-                                                        mark.part_b = min(25.0, float(question_marks))
+                                                        mark.part_b = float(question_marks)
                                                         section_b_found = True
                                             
                                             # If still not found, try alternative patterns
@@ -3189,13 +3286,13 @@ def add_marks(session_id):
                                                         if isinstance(question_data, dict):
                                                             section_a_total = sum(float(v) for k, v in question_data.items() if v and str(v).strip())
                                                             if section_a_total > 0:
-                                                                mark.part_a = min(25.0, section_a_total)
+                                                                mark.part_a = section_a_total
                                                                 section_a_found = True
                                                         elif isinstance(question_data, (int, float, str)):
                                                             try:
                                                                 val = float(question_data)
                                                                 if val > 0:
-                                                                    mark.part_a = min(25.0, val)
+                                                                    mark.part_a = val
                                                                     section_a_found = True
                                                             except (ValueError, TypeError):
                                                                 pass
@@ -3204,13 +3301,13 @@ def add_marks(session_id):
                                                         if isinstance(question_data, dict):
                                                             section_b_total = sum(float(v) for k, v in question_data.items() if v and str(v).strip())
                                                             if section_b_total > 0:
-                                                                mark.part_b = min(25.0, section_b_total)
+                                                                mark.part_b = section_b_total
                                                                 section_b_found = True
                                                         elif isinstance(question_data, (int, float, str)):
                                                             try:
                                                                 val = float(question_data)
                                                                 if val > 0:
-                                                                    mark.part_b = min(25.0, val)
+                                                                    mark.part_b = val
                                                                     section_b_found = True
                                                             except (ValueError, TypeError):
                                                                 pass
@@ -3236,6 +3333,7 @@ def add_marks(session_id):
                             
                             # Save the auto-populated mark
                             if selected_subject.subject_type in ('Theory', 'Theory (UG)', 'Theory (PG)'):
+                                _apply_scrutinized_part_totals(mark, student, part_totals)
                                 _round_theory_component_marks(mark)
                             db.session.add(mark)
                             db.session.commit()
@@ -3252,7 +3350,7 @@ def add_marks(session_id):
                                 
                                 exam_entry = _find_exam_entry_for_result_subject(session, selected_subject)
                                 
-                                if exam_entry and exam_entry.marks_data:
+                                if exam_entry and exam_entry.marks_data and not _exam_entry_part_field(exam_entry):
                                     try:
                                         exam_marks = json.loads(exam_entry.marks_data)
                                         rows = exam_marks.get('rows', [])
@@ -3282,20 +3380,20 @@ def add_marks(session_id):
                                                     if isinstance(question_marks, dict):
                                                         section_a_total = sum(float(v) for k, v in question_marks.items() if v and str(v).strip())
                                                         if section_a_total > 0:
-                                                            mark.part_a = min(25.0, section_a_total)
+                                                            mark.part_a = section_a_total
                                                             section_a_found = True
                                                     elif isinstance(question_marks, (int, float)):
-                                                        mark.part_a = min(25.0, float(question_marks))
+                                                        mark.part_a = float(question_marks)
                                                         section_a_found = True
                                                 
                                                 elif ('section b' in question_label or 'part b' in question_label) and not section_b_found:
                                                     if isinstance(question_marks, dict):
                                                         section_b_total = sum(float(v) for k, v in question_marks.items() if v and str(v).strip())
                                                         if section_b_total > 0:
-                                                            mark.part_b = min(25.0, section_b_total)
+                                                            mark.part_b = section_b_total
                                                             section_b_found = True
                                                     elif isinstance(question_marks, (int, float)):
-                                                        mark.part_b = min(25.0, float(question_marks))
+                                                        mark.part_b = float(question_marks)
                                                         section_b_found = True
                                     except Exception as e:
                                         current_app.logger.debug(f"Error importing exam marks for student {student.student_id}: {e}")
@@ -3304,6 +3402,7 @@ def add_marks(session_id):
                             
                             # Save the mark even if no data was imported
                             if selected_subject.subject_type in ('Theory', 'Theory (UG)', 'Theory (PG)'):
+                                _apply_scrutinized_part_totals(mark, student, part_totals)
                                 _round_theory_component_marks(mark)
                             db.session.add(mark)
                             db.session.commit()
@@ -3316,6 +3415,7 @@ def add_marks(session_id):
                         )
                         
                         if selected_subject.subject_type in ('Theory', 'Theory (UG)', 'Theory (PG)'):
+                            _apply_scrutinized_part_totals(mark, student, part_totals)
                             _round_theory_component_marks(mark)
                         db.session.add(mark)
                         db.session.commit()
@@ -3719,6 +3819,7 @@ def course_wise_result(session_id):
     if not _can_access_session(session):
         flash('You do not have access to this session.', 'danger')
         return redirect(url_for('result_management.index'))
+    _prepare_result_students(session)
     
     subjects = RSubject.query.filter_by(session_id=session_id).order_by(RSubject.code).all()
     selected_subject_id = request.args.get('subject_id', type=int)
@@ -3755,6 +3856,7 @@ def course_wise_result(session_id):
         
         try:
             _sync_subject_marks_retake_grades(session, selected_subject)
+            duplicate_ids = _prefixless_duplicate_ids(session)
 
             # If registrations exist, use them. Otherwise, query marks directly (for backward compatibility)
             if registrations_count > 0:
@@ -3763,14 +3865,14 @@ def course_wise_result(session_id):
                     .select_from(RStudent)\
                     .join(RCourseRegistration, (RCourseRegistration.student_id == RStudent.id) & (RCourseRegistration.subject_id == selected_subject_id))\
                     .outerjoin(RMark, (RMark.student_id == RStudent.id) & (RMark.subject_id == selected_subject_id))\
-                    .filter(RStudent.session_id == session_id)\
+                    .filter(RStudent.session_id == session_id, RStudent.id.notin_(duplicate_ids))\
                     .order_by(RStudent.student_id).all()
             else:
                 # No registrations found - query marks directly (marks exist but registrations don't)
                 results = db.session.query(*all_columns)\
                     .select_from(RStudent)\
                     .join(RMark, (RMark.student_id == RStudent.id) & (RMark.subject_id == selected_subject_id))\
-                    .filter(RStudent.session_id == session_id)\
+                    .filter(RStudent.session_id == session_id, RStudent.id.notin_(duplicate_ids))\
                     .order_by(RStudent.student_id).all()
         except Exception as e:
             current_app.logger.error(f'Error fetching course-wise results: {e}', exc_info=True)
@@ -3790,6 +3892,7 @@ def student_wise_result(session_id):
     if not _can_access_session(session):
         flash('You do not have access to this session.', 'danger')
         return redirect(url_for('result_management.index'))
+    _prepare_result_students(session)
     students = _get_registered_students_for_session(session_id)
 
     selected_student_id = request.args.get('student_id', type=int)
@@ -4007,6 +4110,7 @@ def _query_course_result_rows(session_id, subject):
     ]
     all_columns = base_columns + _course_result_extra_columns(subject)
     registrations_count = RCourseRegistration.query.filter_by(subject_id=subject.id).count()
+    duplicate_ids = _prefixless_duplicate_ids(RSession.query.get(session_id))
     if registrations_count > 0:
         return db.session.query(*all_columns)\
             .join(RMark, RStudent.id == RMark.student_id)\
@@ -4015,12 +4119,12 @@ def _query_course_result_rows(session_id, subject):
                 (RCourseRegistration.student_id == RStudent.id)
                 & (RCourseRegistration.subject_id == subject.id)
             )\
-            .filter(RMark.subject_id == subject.id)\
+            .filter(RMark.subject_id == subject.id, RStudent.id.notin_(duplicate_ids))\
             .order_by(RStudent.student_id).all()
     return db.session.query(*all_columns)\
         .select_from(RStudent)\
         .join(RMark, (RMark.student_id == RStudent.id) & (RMark.subject_id == subject.id))\
-        .filter(RStudent.session_id == session_id)\
+        .filter(RStudent.session_id == session_id, RStudent.id.notin_(duplicate_ids))\
         .order_by(RStudent.student_id).all()
 
 def _resolve_course_result_display(res, marks_data):
@@ -4103,6 +4207,17 @@ class PDFGenerator:
         self.doc.addPageTemplates([template])
         self.doc.build(elements)
 
+def _theory_mark_split(subject, session):
+    """Return the UG or PG Theory mark distribution from the academic rules.
+
+    Subjects saved as plain 'Theory' have no category, so the session year decides.
+    """
+    is_ug = subject.subject_type == 'Theory (UG)' or (
+        subject.subject_type == 'Theory'
+        and _canonical_year_label(session.year) in ('first', 'second', 'third', 'fourth')
+    )
+    return result_split('theory_ug' if is_ug else 'theory_pg')
+
 class CourseTabulationPDF(PDFGenerator):
     def __init__(self, buffer, subject, session, remark_by_roll=None):
         from reportlab.lib.pagesizes import A4
@@ -4151,7 +4266,13 @@ class CourseTabulationPDF(PDFGenerator):
         specific_headers = []
         # Specific headers based on subject type
         if self.subject.subject_type in ['Theory', 'Theory (UG)', 'Theory (PG)']:
-            specific_headers = ['Attendance\n(10)', 'C.A.\n(40)', 'Sec. A\n(25)', 'Sec. B\n(25)']
+            split = _theory_mark_split(self.subject, self.session)
+            specific_headers = [
+                f"Attendance\n({split['attendance']})",
+                f"C.A.\n({split['ca']})",
+                f"Sec. A\n({split['part_a']})",
+                f"Sec. B\n({split['part_b']})",
+            ]
         elif self.subject.subject_type == 'Sessional':
             specific_headers = ['Attendance\n(10)', 'Report\n(60)', 'Viva\n(30)']
         elif self.subject.subject_type == 'Dissertation':
@@ -4382,6 +4503,7 @@ def download_course_result(session_id, subject_id):
             return redirect(url_for('result_management.course_wise_result', session_id=session_id))
         
         session = _get_rsession_or_404(session_id)
+        _prepare_result_students(session)
         subject = _get_rsubject_or_404(subject_id, session_id=session_id)
         _sync_subject_marks_retake_grades(session, subject)
         results = _query_course_result_rows(session_id, subject)
@@ -4611,6 +4733,7 @@ def download_student_result_docx(session_id, student_id):
 @login_required
 def download_all_student_results(session_id):
     session = _get_rsession_or_404(session_id)
+    _prepare_result_students(session)
     students = _get_registered_students_for_session(session_id)
     
     if not students:
@@ -4693,6 +4816,7 @@ def download_all_student_results(session_id):
 @login_required
 def download_all_course_results(session_id):
     session = _get_rsession_or_404(session_id)
+    _prepare_result_students(session)
     subjects = RSubject.query.filter_by(session_id=session_id).all()
 
     if not subjects:

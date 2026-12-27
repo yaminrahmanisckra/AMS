@@ -121,7 +121,7 @@
                         {% if selected_subject.subject_type in ['Theory', 'Theory (PG)', 'Theory (UG)'] %}
                             <td>
                                 <div class="d-flex align-items-center gap-1">
-                                    <input type="number" step="1" class="form-control marks-input attendance-input" name="attendance_{{ student.id }}" value="{{ (mark.attendance|round(0)|int) if mark and mark.attendance is not none else '' }}" data-student-id="{{ student.id }}">
+                                    <input type="number" step="1" class="form-control marks-input attendance-input" name="attendance_{{ student.id }}" value="{{ (mark.attendance|result_mark) if mark and mark.attendance is not none else '' }}" data-student-id="{{ student.id }}">
                                     {% if mark and mark.attendance_manual %}
                                         <span class="badge bg-info manual-badge" id="manual-badge-{{ student.id }}">Manual</span>
                                     {% else %}
@@ -129,9 +129,9 @@
                                     {% endif %}
                                 </div>
                             </td>
-                            <td><input type="number" step="1" class="form-control marks-input" name="continuous_assessment_{{ student.id }}" value="{{ (mark.continuous_assessment|round(0)|int) if mark and mark.continuous_assessment is not none else '' }}"></td>
-                            <td><input type="number" step="1" class="form-control marks-input" name="part_a_{{ student.id }}" value="{{ (mark.part_a|round(0)|int) if mark and mark.part_a is not none else '' }}"></td>
-                            <td><input type="number" step="1" class="form-control marks-input" name="part_b_{{ student.id }}" value="{{ (mark.part_b|round(0)|int) if mark and mark.part_b is not none else '' }}"></td>
+                            <td><input type="number" step="1" class="form-control marks-input" name="continuous_assessment_{{ student.id }}" value="{{ (mark.continuous_assessment|result_mark) if mark and mark.continuous_assessment is not none else '' }}"></td>
+                            <td><input type="number" step="1" class="form-control marks-input" name="part_a_{{ student.id }}" value="{{ (mark.part_a|result_mark) if mark and mark.part_a is not none else '' }}"></td>
+                            <td><input type="number" step="1" class="form-control marks-input" name="part_b_{{ student.id }}" value="{{ (mark.part_b|result_mark) if mark and mark.part_b is not none else '' }}"></td>
                         {% elif selected_subject.subject_type == 'Sessional' %}
                             <td>
                                 <div class="d-flex align-items-center gap-1">

@@ -84,11 +84,11 @@
                 <tr>
                     <td>{{ student_id }}</td>
                     <td>{{ name }}</td>
-                    <td>{{ attendance|round(0)|int if attendance is not none }}</td>
-                    <td>{{ continuous_assessment|round(0)|int if continuous_assessment is not none }}</td>
-                    <td>{{ part_a|round(0)|int if part_a is not none }}</td>
-                    <td>{{ part_b|round(0)|int if part_b is not none }}</td>
-                    <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                    <td>{{ attendance|result_mark if attendance is not none }}</td>
+                    <td>{{ continuous_assessment|result_mark if continuous_assessment is not none }}</td>
+                    <td>{{ part_a|result_mark if part_a is not none }}</td>
+                    <td>{{ part_b|result_mark if part_b is not none }}</td>
+                    <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                     <td>{{ grade_letter or 'N/A' }}</td>
                     <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                     <td>{% if is_retake %}Retake{% endif %}</td>
@@ -102,7 +102,7 @@
                     <td>{{ "%.1f"|format(attendance) if attendance is not none }}</td>
                     <td>{{ "%.1f"|format(sessional_report) if sessional_report is not none }}</td>
                     <td>{{ "%.1f"|format(sessional_viva) if sessional_viva is not none }}</td>
-                    <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                    <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                     <td>{{ grade_letter or 'N/A' }}</td>
                     <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                     <td>{% if is_retake %}Retake{% endif %}</td>
@@ -116,7 +116,7 @@
                     <td>{{ "%.1f"|format(attendance) if attendance is not none }}</td>
                     <td>{{ "%.1f"|format(thesis_evaluation) if thesis_evaluation is not none }}</td>
                     <td>{{ "%.1f"|format(presentation) if presentation is not none }}</td>
-                    <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                    <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                     <td>{{ grade_letter or 'N/A' }}</td>
                     <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                     <td>{% if is_retake %}Retake{% endif %}</td>
@@ -130,7 +130,7 @@
                         <td>{{ name }}</td>
                         <td>{{ "%.1f"|format(supervisor_assessment) if supervisor_assessment is not none }}</td>
                         <td>{{ "%.1f"|format(proposal_presentation) if proposal_presentation is not none }}</td>
-                        <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                        <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                         <td>{{ grade_letter or 'N/A' }}</td>
                         <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                         <td>{% if is_retake %}Retake{% endif %}</td>
@@ -144,7 +144,7 @@
                         <td>{{ "%.1f"|format(supervisor_assessment) if supervisor_assessment is not none }}</td>
                         <td>{{ "%.1f"|format(project_report) if project_report is not none }}</td>
                         <td>{{ "%.1f"|format(defense) if defense is not none }}</td>
-                        <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                        <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                         <td>{{ grade_letter or 'N/A' }}</td>
                         <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                         <td>{% if is_retake %}Retake{% endif %}</td>
@@ -157,7 +157,7 @@
                     <td>{{ student_id }}</td>
                     <td>{{ name }}</td>
                     <td>{{ "%.1f"|format(viva) if viva is not none }}</td>
-                    <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                    <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                     <td>{{ grade_letter or 'N/A' }}</td>
                     <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                     <td>{% if is_retake %}Retake{% endif %}</td>
@@ -168,7 +168,7 @@
                 <tr>
                     <td>{{ student_id }}</td>
                     <td>{{ name }}</td>
-                    <td>{{ "%.0f"|format(total_marks) if total_marks is not none else 'N/A' }}</td>
+                    <td>{{ total_marks|result_mark if total_marks is not none else 'N/A' }}</td>
                     <td>{{ grade_letter or 'N/A' }}</td>
                     <td>{{ "%.2f"|format(grade_point) if grade_point is not none else 'N/A' }}</td>
                     <td>{% if is_retake %}Retake{% endif %}</td>
