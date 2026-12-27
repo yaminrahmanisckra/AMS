@@ -247,24 +247,16 @@ def _roll_grid(c, digits, prefix):
 
 
 def _bubble_guide(c, x_mm, y_mm, width_mm, prefix):
-    """How to fill the bubbles, with correct and wrong examples (left of the grid)."""
+    """How to fill a bubble: one correct and three wrong examples (left of the grid).
+
+    ``y_mm`` is the top of the block; returns the mm y just under it.
+    """
     x = x_mm * mm
     c.setFillColor(black)
-    c.setFont(BOLD, 12)
-    c.drawString(x, _pt(0, y_mm)[1], 'Roll Number')
-    lines = [
-        'Write each digit of your roll number in a box, then fill the matching bubble below it.',
-        'Use a black or blue pen. Fill the bubble completely.',
-    ]
-    c.setFont(FONT, 9.5)
-    y = y_mm + 6.5
-    for line in lines:
-        for part in simpleSplit(line, FONT, 9.5, width_mm * mm):
-            c.drawString(x, _pt(0, y)[1], part)
-            y += 4.6
-        y += 1.2
+    c.setFont(BOLD, 10)
+    c.drawString(x, _pt(0, y_mm + 3.5)[1], 'How to fill a bubble')
+    y = y_mm + 10.0
     # Examples: one correct, three wrong.
-    y += 3.5
     c.setFont(BOLD, 9.5)
     c.drawString(x, _pt(0, y + 1.2)[1], 'Correct')
     cx = x + 17 * mm
@@ -310,10 +302,10 @@ def _name_box(c, left_mm, top_mm, width_mm, height_mm):
     c.setFillColor(black)
     c.setFont(BOLD, 9)
     c.setFont(BOLD, 10)
-    c.drawString(x + 2.5 * mm, _pt(0, top_mm + 5.0)[1], 'Candidate\'s name')
+    c.drawString(x + 2.5 * mm, _pt(0, top_mm + 5.0)[1], 'Candidate\'s Name (BLOCK LETTER)')
     c.setStrokeColor(GREY)
     c.setLineWidth(0.4)
-    for line_mm in (top_mm + 12.5, top_mm + 20.0):
+    for line_mm in (top_mm + height_mm * 0.5, top_mm + height_mm - 4.0):
         c.line(x + 2 * mm, _pt(0, line_mm)[1], x + (width_mm - 2) * mm, _pt(0, line_mm)[1])
     c.setStrokeColor(black)
 
@@ -337,9 +329,9 @@ def _part_one(c, code, header, shape_text, logo, roll_digits=None, roll_prefix='
         # The bubble grid is the roll; the boxes above the bubbles take the digits.
         # Left: how to fill it, then the name. Middle: the grid. Right: the QR.
         _roll_grid(c, roll_digits, roll_prefix)
-        guide_end = _bubble_guide(c, LEFT_COL_MM, 45.0, LEFT_COL_WIDTH_MM, roll_prefix)
-        name_top = guide_end + 4.0
-        _name_box(c, LEFT_COL_MM, name_top, LEFT_COL_WIDTH_MM, min(24.0, 104.0 - name_top))
+        name_top = _FID_TOP - FIDUCIAL / 2          # level with the top of the grid
+        _name_box(c, LEFT_COL_MM, name_top, LEFT_COL_WIDTH_MM, 28.0)
+        _bubble_guide(c, LEFT_COL_MM, name_top + 36.0, LEFT_COL_WIDTH_MM, roll_prefix)
         return
 
     # Bubbles off: a box for the roll written by hand.
@@ -389,14 +381,11 @@ def _part_two(c, code, header, shape_text, logo, instructions):
     # Code and QR.
     qr_top_mm = below + 8.0
     qr_x, qr_y = _pt(QR_LEFT_MM, qr_top_mm + 34.0)
-    _code_block(c, code, qr_x, qr_y, with_text=False)   # the big code beside it is enough
+    _code_block(c, code, qr_x, qr_y)   # code under the QR, as on Part 1
     left = 16 * mm
-    c.setFillColor(black)
-    c.setFont(BOLD, 40)
-    c.drawString(left, _pt(0, qr_top_mm + 20.5)[1], display_code(code))
 
     # Instructions written by the committee.
-    y = qr_top_mm + 46.0
+    y = qr_top_mm + 48.0
     c.setFont(BOLD, 11)
     c.drawString(left, _pt(0, y)[1], 'Instructions to the candidate')
     width = 182 * mm - 4 * mm

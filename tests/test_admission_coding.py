@@ -103,7 +103,7 @@ def test_cover_pdf_has_one_page_per_code_with_code_on_both_parts(app, client, se
     assert doc.page_count == 3
     for page, code in zip(doc, codes):
         text = page.get_text()
-        assert text.count(display_code(code)) >= 3  # Part 1, Part 2 and the big Part 2 code.
+        assert text.count(display_code(code)) >= 2  # under the QR on Part 1 and Part 2.
         assert 'Roll Number' in text and 'Total marks obtained' in text and 'Tear here' in text
         assert 'Cover No.' not in text and 'Code No.' not in text
     with app.app_context():

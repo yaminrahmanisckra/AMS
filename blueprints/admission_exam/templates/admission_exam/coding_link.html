@@ -438,7 +438,15 @@
             note.textContent = GRID
                 ? 'Hold Part 1 in the frame: the QR and the roll bubbles are read automatically.'
                 : 'Hold the QR inside the frame. It is read automatically.';
-            var lastCode = null, votes = {}, tries = 0;
+            var lastCode = null, votes = {}, since = 0, lastReason = '';
+            var REASONS = {
+                'no-marks': 'the four black squares around the bubbles are not in view',
+                'too-far': 'the paper is too far: bring the phone closer',
+                'low-contrast': 'the picture is too dark or faint',
+                'unclear': 'a column has a faint or double mark',
+                'empty': 'no bubble is filled',
+                'gap': 'a column in the middle is empty'
+            };
             function finish(text) {
                 scanning = false;   // the camera stays on; it scans again after Save
                 note.textContent = text;
@@ -452,7 +460,7 @@
                         var code = String(qr.rawValue || '').toUpperCase();
                         if (code !== lastCode) {
                             // New script: show the code at once, then read its bubbles.
-                            lastCode = code; votes = {}; tries = 0;
+                            lastCode = code; votes = {}; since = Date.now(); lastReason = '';
                             codeInput.value = code;
                             codeError.textContent = '';
                             markScanned(true);
@@ -467,6 +475,7 @@
                             note.textContent = 'Code read. Reading the roll bubbles…';
                         }
                         var result = readBubbles(qr);
+                        if (result && result.reason) lastReason = result.reason;
                         if (result && result.digits) {
                             votes[result.digits] = (votes[result.digits] || 0) + 1;
                             if (votes[result.digits] >= 2) {   // the same roll in 2 frames
@@ -481,9 +490,10 @@
                         }
                     }
                     if (lastCode) {
-                        tries += 1;
-                        if (tries >= 10) {
-                            finish('Code read. The bubbles could not be read: type the roll from the Roll No. box.');
+                        // Keep trying for 8 seconds: the grid is often still moving into view.
+                        if (Date.now() - since >= 8000) {
+                            var why = REASONS[lastReason] ? ' (' + REASONS[lastReason] + ')' : '';
+                            finish('Code read. The bubbles could not be read' + why + ': type the roll from the Roll No. box.');
                             rollInput.focus();
                             return;
                         }

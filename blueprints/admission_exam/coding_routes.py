@@ -373,11 +373,20 @@ def _cover_logo_png():
         key = (path, os.path.getmtime(path))
         if key not in _COVER_LOGO_CACHE:
             image = Image.open(path).convert('RGBA')
+            bbox = image.getchannel('A').getbbox()   # drop transparent margins first
+            if bbox:
+                image = image.crop(bbox)
             image.thumbnail((400, 400))
             page = Image.new('RGBA', image.size, 'white')
             page.alpha_composite(image)
+            grey = page.convert('L')
+            # The SVG is rendered onto a larger canvas: crop to the crest itself,
+            # or it prints tiny inside its box.
+            box = grey.point(lambda v: 255 if v < 245 else 0).getbbox()
+            if box:
+                grey = grey.crop(box)
             out = io.BytesIO()
-            page.convert('L').save(out, 'PNG')
+            grey.save(out, 'PNG')
             _COVER_LOGO_CACHE.clear()
             _COVER_LOGO_CACHE[key] = out.getvalue()
         return _COVER_LOGO_CACHE[key]
