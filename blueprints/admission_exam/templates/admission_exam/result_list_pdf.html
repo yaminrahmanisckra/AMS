@@ -43,9 +43,25 @@ td { font-size: 10pt; }
 .sl { width: 8%; text-align: center; }
 .roll { width: 18%; }
 .appid { width: 22%; }
+.marks { width: 13%; text-align: center; }
+table.with-marks .roll { width: 13%; }
+table.with-marks .appid { width: 17%; }
+table.with-marks td { padding-top: 8pt; padding-bottom: 8pt; }
+table.list { table-layout: fixed; }
+table.list.tail { margin-top: 0; }
+table.list.tail tr:first-child td { border-top: none; }
+.keep-together { break-inside: avoid; page-break-inside: avoid; }
+.sign-title {
+    margin: 22pt 0 0;
+    text-align: center;
+    font-size: 10pt;
+    font-weight: 700;
+}
 .sign-block {
-    margin-top: 28pt;
+    margin-top: 4pt;
     width: 100%;
+    margin-left: auto;
+    margin-right: auto;
 }
 .sign-block td {
     border: none;
@@ -58,14 +74,14 @@ td { font-size: 10pt; }
     text-align: center;
 }
 .sign-space {
-    height: 22mm;
+    height: 13mm;
     margin: 0 auto 4pt;
 }
 .sign-line {
     border-top: 0.7pt solid #222;
-    width: 70%;
-    margin: 0 auto 6pt;
-    padding-top: 4pt;
+    width: 80%;
+    margin: 0 auto 3pt;
+    padding-top: 0;
     font-size: 9pt;
     color: #555;
 }
@@ -106,49 +122,85 @@ td { font-size: 10pt; }
     <p class="meta">Total: {{ candidates|length }} · Generated: {{ generated_at }}</p>
 </div>
 
-<table>
+{% macro list_head() %}
     <thead>
         <tr>
-            <th class="sl">{% if kind in ('viva', 'final', 'waiting') %}Merit{% else %}SL{% endif %}</th>
+            <th class="sl">{% if rank_of %}Merit{% else %}SL{% endif %}</th>
             <th class="roll">Roll No.</th>
-            <th class="appid">Application ID</th>
             <th>Name of the Candidate</th>
+            {% if marks_columns %}
+            <th class="marks">Written Marks</th>
+            <th class="marks">Viva Marks</th>
+            {% endif %}
         </tr>
     </thead>
-    <tbody>
-        {% for c in candidates %}
+{% endmacro %}
+{% macro list_row(c, n) %}
         <tr>
-            <td class="sl">{{ loop.index }}</td>
+            <td class="sl">{{ rank_of[c.id] if rank_of and c.id in rank_of else n }}</td>
             <td class="roll">{{ c.roll_no or '—' }}</td>
-            <td class="appid">{{ c.application_id }}</td>
             <td>{{ c.full_name }}</td>
+            {% if marks_columns %}
+            <td class="marks">{{ '%g'|format(c.written_marks) if c.written_marks is not none else '' }}</td>
+            <td class="marks"></td>
+            {% endif %}
         </tr>
-        {% else %}
+{% endmacro %}
+{# The last rows go with the signatures, so the signatures never sit alone on a new page. #}
+{% set tail_size = 3 %}
+{% set split_at = candidates|length - tail_size if candidates|length > tail_size else 0 %}
+{% set table_class = 'list' ~ (' with-marks' if marks_columns else '') %}
+
+{% if not candidates %}
+<table class="{{ table_class }}">
+    {{ list_head() }}
+    <tbody>
         <tr>
-            <td colspan="4" style="text-align:center; padding: 16pt;">No candidates on this list.</td>
+            <td colspan="{{ 5 if marks_columns else 3 }}" style="text-align:center; padding: 16pt;">No candidates on this list.</td>
         </tr>
-        {% endfor %}
     </tbody>
 </table>
-
-<table class="sign-block">
-    <tr>
-        <td class="sign-spacer"></td>
-        <td class="sign-box">
-            <div class="sign-space"></div>
-            <div class="sign-line">Signature</div>
-            {% if chairman_name %}
-            <p class="sign-name">{{ chairman_name }}</p>
-            {% else %}
-            <p class="sign-name" style="border-bottom: 0.6pt solid #999; width: 70%; margin: 0 auto 4pt; min-height: 14pt;"></p>
-            {% endif %}
-            <p class="sign-role">{{ chairman_designation }}</p>
-        </td>
-    </tr>
+{% elif split_at %}
+<table class="{{ table_class }}">
+    {{ list_head() }}
+    <tbody>
+        {% for c in candidates[:split_at] %}{{ list_row(c, loop.index) }}{% endfor %}
+    </tbody>
 </table>
+{% endif %}
 
-<p class="footer">
-    Published by the Examination Committee · {{ tenant.display_with_university }}
-</p>
+<div class="keep-together">
+    {% if candidates %}
+    <table class="{{ table_class }}{{ ' tail' if split_at else '' }}">
+        {% if not split_at %}{{ list_head() }}{% endif %}
+        <tbody>
+            {% for c in candidates[split_at:] %}{{ list_row(c, split_at + loop.index) }}{% endfor %}
+        </tbody>
+    </table>
+    {% endif %}
+
+    {% set signers = committee_signers or [{'name': chairman_name, 'designation': '', 'role': 'Chairman'}] %}
+    {% if committee_label %}<p class="sign-title">{{ committee_label }}</p>{% endif %}
+    {% for row in signers|batch(3) %}
+    {# A short last row is narrower and centred. #}
+    <table class="sign-block" style="width: {{ (row|length * 100 / 3)|round(2) }}%;">
+        <tr>
+            {% for s in row %}
+            <td class="sign-box" style="width: {{ (100 / row|length)|round(2) }}%;">
+                <div class="sign-space"></div>
+                <div class="sign-line"></div>
+                <p class="sign-name">{{ s.name or '' }}</p>
+                {% if s.designation %}<p class="sign-desig">{{ s.designation }}</p>{% endif %}
+                <p class="sign-role">{{ s.role }}</p>
+            </td>
+            {% endfor %}
+        </tr>
+    </table>
+    {% endfor %}
+
+    <p class="footer">
+        Published by the Examination Committee · {{ tenant.display_with_university }}
+    </p>
+</div>
 </body>
 </html>

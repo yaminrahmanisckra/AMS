@@ -1,0 +1,508 @@
+{% extends "base.html" %}
+{% block title %}রিটেক রেজিস্ট্রেশন{% endblock %}
+{% block mobile_title %}রিটেক{% endblock %}
+
+{% block content %}
+<div class="container my-4" style="max-width: 860px;">
+    <div class="d-flex justify-content-between align-items-start gap-2 mb-3">
+        <div>
+            <h1 class="h4 mb-1">রিটেক রেজিস্ট্রেশন</h1>
+            <p class="text-muted small mb-0">একজন শিক্ষার্থী বাছুন, তারপর যে কোর্সগুলো রিটেক নেবেন সেগুলো যোগ করুন।</p>
+        </div>
+        <a href="{{ url_for('course_management.coordinator_registrations') }}" class="btn btn-outline-secondary btn-sm text-nowrap">
+            <i class="fas fa-arrow-left me-1"></i>ফিরে যান
+        </a>
+    </div>
+
+    <div id="status" role="status" aria-live="polite"></div>
+
+    <section class="card shadow-sm mb-3">
+        <div class="card-body">
+            <label for="studentSearch" class="form-label fw-semibold">১. শিক্ষার্থী</label>
+            <input type="search" class="form-control" id="studentSearch" placeholder="রোল বা নাম লিখুন" autocomplete="off">
+            <div class="list-group mt-1" id="studentResults"></div>
+            <div id="studentInfo" class="mt-3" hidden>
+                <div class="fw-semibold" id="studentName"></div>
+                <div class="small text-muted" id="studentRetakes"></div>
+                <div class="row g-2 mt-1">
+                    <div class="col-12 small" id="semesterNote"></div>
+                    <div class="col-sm-4">
+                        <label for="runSession" class="form-label small mb-0">বর্তমান সেশন</label>
+                        <select class="form-select form-select-sm" id="runSession">
+                            <option value="">বাছুন</option>
+                            {% for value in academic_sessions %}<option value="{{ value }}">{{ value }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-sm-4">
+                        <label for="runYear" class="form-label small mb-0">বর্তমান ইয়ার</label>
+                        <select class="form-select form-select-sm" id="runYear">
+                            <option value="">বাছুন</option>
+                            {% for value in year_options %}<option value="{{ value }}">{{ value }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-sm-4">
+                        <label for="runTerm" class="form-label small mb-0">বর্তমান টার্ম</label>
+                        <select class="form-select form-select-sm" id="runTerm">
+                            <option value="">বাছুন</option>
+                            {% for value in ['First', 'Second', 'Thesis Term'] %}<option value="{{ value }}">{{ value }}</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="card shadow-sm mb-3" id="courseSection" hidden>
+        <div class="card-body">
+            <label for="courseSearch" class="form-label fw-semibold">২. রিটেক কোর্স</label>
+            <input type="search" class="form-control" id="courseSearch" placeholder="কোর্স কোড বা নাম লিখুন" autocomplete="off">
+            <div class="list-group mt-1" id="courseResults"></div>
+            <div id="entries" class="mt-3"></div>
+            <div class="text-end">
+                <button type="button" class="btn btn-primary" id="saveBtn" hidden>
+                    <i class="fas fa-save me-1"></i>সেভ করুন
+                </button>
+            </div>
+        </div>
+    </section>
+</div>
+
+<template id="entryTemplate">
+    <div class="border rounded p-3 mb-3 entry">
+        <div class="d-flex justify-content-between gap-2">
+            <div>
+                <div class="fw-semibold" data-role="title"></div>
+                <div class="small text-muted" data-role="curriculum"></div>
+            </div>
+            <button type="button" class="btn-close" data-role="remove" aria-label="কোর্সটি বাদ দিন"></button>
+        </div>
+
+        <fieldset class="mt-2">
+            <legend class="form-label fs-6 mb-1">ক্লাস টেস্ট আবার দেবেন?</legend>
+            <div class="form-check form-check-inline">
+                <label class="form-check-label"><input class="form-check-input" type="radio" data-role="classTest" value="yes">হ্যাঁ, নতুন করে দেবেন</label>
+            </div>
+            <div class="form-check form-check-inline">
+                <label class="form-check-label"><input class="form-check-input" type="radio" data-role="classTest" value="no">না, আগের নম্বর থাকবে</label>
+            </div>
+            <div class="small text-warning-emphasis" data-role="marksNote" hidden>
+                আগের ক্লাস টেস্টের নম্বর নিজে থেকে কপি করা যাবে না। নম্বর হাতে তুলতে হবে।
+            </div>
+        </fieldset>
+
+        <div class="mt-2">
+            <label class="form-label mb-1" data-role="relevantLabel">চলতি কোন কোর্সের সঙ্গে মেলে?</label>
+            <select data-role="relevant" hidden></select>
+            <div class="position-relative">
+                <input type="text" class="form-select form-select-sm" data-role="relevantSearch" role="combobox"
+                       aria-autocomplete="list" aria-expanded="false" autocomplete="off"
+                       placeholder="কোড বা নাম লিখুন, অথবা তালিকা থেকে বাছুন">
+                <div class="list-group position-absolute w-100 shadow overflow-auto" data-role="relevantList" role="listbox"
+                     style="max-height: 260px; z-index: 20;" hidden></div>
+            </div>
+            <div class="small text-muted" data-role="relevantNote"></div>
+        </div>
+
+        <fieldset class="mt-2" data-role="mergeField">
+            <legend class="form-label fs-6 mb-1">প্রশ্ন কি ওই কোর্সের সঙ্গে একই?</legend>
+            <div class="form-check form-check-inline">
+                <label class="form-check-label"><input class="form-check-input" type="radio" data-role="merge" value="yes">হ্যাঁ, একই প্রশ্ন ও পরীক্ষক</label>
+            </div>
+            <div class="form-check form-check-inline">
+                <label class="form-check-label"><input class="form-check-input" type="radio" data-role="merge" value="no">না, আলাদা</label>
+            </div>
+        </fieldset>
+
+        <div class="row g-2 mt-1">
+            <div class="col-sm-4">
+                <label class="form-label small mb-0" data-role="remarkLabel">ধরন</label>
+                <select class="form-select form-select-sm" data-role="remark">
+                    <option value="Retake">Retake</option>
+                    <option value="Re-retake">Re-retake</option>
+                </select>
+            </div>
+            <div class="col-sm-4">
+                <label class="form-label small mb-0" data-role="sourceYearLabel">কোর্সটি যে ইয়ারের</label>
+                <select class="form-select form-select-sm" data-role="sourceYear"></select>
+            </div>
+            <div class="col-sm-4">
+                <label class="form-label small mb-0" data-role="sourceTermLabel">কোর্সটি যে টার্মের</label>
+                <select class="form-select form-select-sm" data-role="sourceTerm"></select>
+            </div>
+        </div>
+        <div class="small text-danger mt-2" data-role="error" role="alert"></div>
+    </div>
+</template>
+
+<script>
+(function () {
+    const API = {{ url_for('course_management.retake_registration')|tojson }};
+    const SPECIAL = 'special';
+    const $ = id => document.getElementById(id);
+    const run = { session: $('runSession'), year: $('runYear'), term: $('runTerm') };
+    let student = null;
+    let entries = [];       // [{course, running, node, part}]
+    let saving = false;
+    let selection = 0;      // increases when the student or semester changes, so late replies are ignored
+
+    function showStatus(text, type) {
+        const box = document.createElement('div');
+        box.className = 'alert alert-' + type + ' py-2';
+        box.textContent = text;
+        $('status').replaceChildren(box);
+        box.scrollIntoView({ block: 'nearest' });
+    }
+
+    async function getJson(path) {
+        const response = await fetch(API + path, { headers: { Accept: 'application/json' } });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) throw new Error(data.message || 'তথ্য আনা যায়নি। আবার চেষ্টা করুন।');
+        return data;
+    }
+
+    // Select a value, adding it when the list does not have it.
+    function choose(select, value) {
+        if (value && !Array.from(select.options).some(o => o.value === value)) select.add(new Option(value, value));
+        select.value = value || '';
+    }
+
+    function curriculum(course) {
+        return 'কারিকুলাম: ' + (course.curriculum || 'উল্লেখ নেই');
+    }
+
+    function semester() {
+        return { session: run.session.value, year: run.year.value, term: run.term.value };
+    }
+
+    function searchBox(input, results, path, key, label, pick, detail) {
+        let timer = null;
+        let latest = 0;
+        const clear = () => { latest++; clearTimeout(timer); results.replaceChildren(); };
+        input.addEventListener('input', () => {
+            clear();
+            const text = input.value.trim();
+            if (text.length < 2) return;
+            const mine = latest;
+            timer = setTimeout(async () => {
+                try {
+                    const items = (await getJson(path + '?q=' + encodeURIComponent(text)))[key];
+                    if (mine !== latest) return;
+                    if (!items.length) {
+                        const none = document.createElement('div');
+                        none.className = 'list-group-item small text-muted';
+                        none.textContent = 'কিছু পাওয়া যায়নি';
+                        results.append(none);
+                    }
+                    items.forEach(item => {
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.className = 'list-group-item list-group-item-action py-2';
+                        button.textContent = label(item);
+                        if (detail) {
+                            const line = document.createElement('div');
+                            line.className = 'small text-muted';
+                            line.textContent = detail(item);
+                            button.append(line);
+                        }
+                        button.addEventListener('click', () => { input.value = ''; clear(); pick(item); });
+                        results.append(button);
+                    });
+                } catch (error) {
+                    if (mine === latest) showStatus(error.message, 'danger');
+                }
+            }, 300);
+        });
+    }
+
+    // A drop-down list that can also be searched. The hidden select keeps the value.
+    function searchableSelect(select, input, list) {
+        const squeeze = text => text.toLowerCase().replace(/[\s-]+/g, '');
+        let active = -1;
+
+        const showChosen = () => { input.value = select.value ? select.selectedOptions[0].text : ''; };
+        const items = () => Array.from(list.querySelectorAll('button'));
+
+        function close() {
+            list.hidden = true;
+            input.setAttribute('aria-expanded', 'false');
+            input.removeAttribute('aria-activedescendant');
+        }
+
+        function mark(index) {
+            const buttons = items();
+            if (!buttons.length) return;
+            active = (index + buttons.length) % buttons.length;
+            buttons.forEach((button, i) => {
+                button.classList.toggle('active', i === active);
+                button.setAttribute('aria-selected', String(i === active));
+            });
+            input.setAttribute('aria-activedescendant', buttons[active].id);
+            buttons[active].scrollIntoView({ block: 'nearest' });
+        }
+
+        function pick(value) {
+            select.value = value;
+            showChosen();
+            close();
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        function open(text) {
+            const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+            const found = Array.from(select.options).filter(option => option.value && (
+                squeeze(option.text).includes(squeeze(text))
+                || words.every(word => option.text.toLowerCase().includes(word))
+            ));
+            list.replaceChildren();
+            found.forEach(option => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.tabIndex = -1;
+                button.id = list.id + option.index;
+                button.setAttribute('role', 'option');
+                button.className = 'list-group-item list-group-item-action py-2 small';
+                button.textContent = option.text;
+                // Keep the focus in the search box until the click is handled.
+                button.addEventListener('mousedown', event => event.preventDefault());
+                button.addEventListener('click', () => pick(option.value));
+                list.append(button);
+            });
+            if (!found.length) {
+                const none = document.createElement('div');
+                none.className = 'list-group-item small text-muted';
+                none.textContent = 'কিছু পাওয়া যায়নি';
+                list.append(none);
+            }
+            list.hidden = false;
+            input.setAttribute('aria-expanded', 'true');
+            active = -1;
+            const chosen = found.findIndex(option => option.value === select.value);
+            if (text || chosen >= 0) mark(Math.max(chosen, 0));
+        }
+
+        input.addEventListener('focus', () => { input.select(); open(''); });
+        input.addEventListener('click', () => { if (list.hidden) open(''); });
+        input.addEventListener('input', event => { event.stopPropagation(); open(input.value.trim()); });
+        // The typed text is not an answer; only a picked course is.
+        input.addEventListener('change', event => event.stopPropagation());
+        input.addEventListener('blur', () => { close(); showChosen(); });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                if (list.hidden) open('');
+                else mark(active + (event.key === 'ArrowDown' ? 1 : (active < 0 ? 0 : -1)));
+            } else if (event.key === 'Enter' && !list.hidden) {
+                event.preventDefault();
+                if (active >= 0 && items()[active]) items()[active].click();
+            } else if (event.key === 'Escape' && !list.hidden) {
+                event.preventDefault();
+                close();
+                showChosen();
+            }
+        });
+        showChosen();
+    }
+
+    function clearEntries() {
+        entries = [];
+        $('entries').replaceChildren();
+        $('saveBtn').hidden = true;
+    }
+
+    function semesterChanged() {
+        selection++;
+        const ready = Object.values(semester()).every(Boolean);
+        $('courseSection').hidden = !student || !ready;
+        if (entries.length) showStatus('সেমিস্টার বদলানোয় বাছা কোর্সগুলো বাদ গেছে। আবার যোগ করুন।', 'warning');
+        clearEntries();
+    }
+
+    async function pickStudent(item) {
+        if (saving) return;
+        selection++;
+        const mine = selection;
+        student = null;
+        clearEntries();
+        $('status').replaceChildren();
+        $('studentInfo').hidden = true;
+        $('courseSection').hidden = true;
+        try {
+            const data = await getJson('/api/student/' + item.id);
+            if (mine !== selection) return;
+            student = item;
+            $('studentName').textContent = item.roll + ' – ' + item.name + (item.batch ? ' (ব্যাচ ' + item.batch + ')' : '');
+            $('studentRetakes').textContent = data.retakes.length
+                ? 'আগে করা রিটেক: ' + data.retakes.map(r => r.code + ' (' + r.semester + ')').join(', ') : '';
+            const found = data.semester || {};
+            Object.keys(run).forEach(key => choose(run[key], found[key]));
+            $('semesterNote').textContent = data.semester
+                ? 'নিয়মিত রেজিস্ট্রেশন থেকে বর্তমান সেমিস্টার বসানো হয়েছে। মিলিয়ে নিন।'
+                : 'বর্তমান সেমিস্টার নিশ্চিতভাবে পাওয়া যায়নি। শিক্ষার্থী এখন যে সেমিস্টারে আছেন, তা বাছুন।';
+            $('studentInfo').hidden = false;
+            $('courseSection').hidden = !data.semester;
+        } catch (error) {
+            if (mine === selection) showStatus(error.message, 'danger');
+        }
+    }
+
+    async function pickCourse(course) {
+        if (saving) return;
+        if (entries.some(e => e.course.code === course.code)) {
+            showStatus(course.code + ' আগেই যোগ করা হয়েছে।', 'warning');
+            return;
+        }
+        const mine = selection;
+        const query = new URLSearchParams({ student_id: student.id, course_id: course.id, ...semester() });
+        try {
+            const data = await getJson('/api/suggest?' + query);
+            if (mine !== selection || entries.some(e => e.course.code === course.code)) return;
+            $('status').replaceChildren();
+            addEntry(course, data);
+        } catch (error) {
+            if (mine === selection) showStatus(error.message, 'danger');
+        }
+    }
+
+    function addEntry(course, data) {
+        const node = $('entryTemplate').content.firstElementChild.cloneNode(true);
+        const part = role => node.querySelector('[data-role="' + role + '"]');
+        const id = 'entry' + Date.now() + course.id;
+        const entry = { course, running: data.running_courses, node, part };
+        part('title').textContent = course.code + ' – ' + course.name;
+        part('curriculum').textContent = curriculum(course);
+        node.querySelectorAll('input[type="radio"]').forEach(input => { input.name = id + input.dataset.role; });
+        ['remark', 'sourceYear', 'sourceTerm'].forEach(role => {
+            part(role).id = id + role;
+            part(role + 'Label').htmlFor = id + role;
+        });
+        part('relevantSearch').id = id + 'relevant';
+        part('relevantLabel').htmlFor = id + 'relevant';
+        part('relevantList').id = id + 'relevantList';
+        part('relevantSearch').setAttribute('aria-controls', id + 'relevantList');
+
+        const relevant = part('relevant');
+        relevant.add(new Option('বাছুন', ''));
+        relevant.add(new Option('কোনোটির সঙ্গে মেলে না (চলতি কমিটি আলাদা পরীক্ষা নেবে)', SPECIAL));
+        data.running_courses.forEach((c, index) => relevant.add(
+            new Option(c.code + ' – ' + c.name + ' [' + c.session + ', ' + c.year + ' / ' + c.term + ']'
+                + (c.curriculum ? ' – ' + c.curriculum : ''), String(index))));
+        relevant.value = data.relevant_index === null ? '' : String(data.relevant_index);
+        searchableSelect(relevant, part('relevantSearch'), part('relevantList'));
+        part('relevantNote').textContent = {
+            same_code: 'একই কোডের কোর্স এখন চালু আছে, তাই সেটি বসানো হয়েছে।',
+            earlier: 'আগে এই কোর্সের জন্য এটি বাছা হয়েছিল। মিলিয়ে নিন।',
+        }[data.relevant_reason] || 'মেলে এমন কোর্স নিজে থেকে পাওয়া যায়নি। আপনি বাছুন।';
+
+        choose(part('remark'), data.remark);
+        [['sourceYear', run.year, data.source.year], ['sourceTerm', run.term, data.source.term]].forEach(([role, from, value]) => {
+            Array.from(from.options).forEach(o => part(role).add(new Option(o.text, o.value)));
+            choose(part(role), value);
+        });
+
+        node.addEventListener('change', () => {
+            part('error').textContent = '';
+            part('mergeField').hidden = relevant.value === SPECIAL;
+            part('marksNote').hidden = answer(entry, 'classTest') !== 'no' || data.has_old_marks;
+        });
+        part('remove').addEventListener('click', () => { if (!saving) removeEntry(entry); });
+        entries.push(entry);
+        $('entries').append(node);
+        $('saveBtn').hidden = false;
+    }
+
+    function removeEntry(entry) {
+        entries = entries.filter(e => e !== entry);
+        entry.node.remove();
+        $('saveBtn').hidden = !entries.length;
+    }
+
+    function answer(entry, role) {
+        const checked = entry.node.querySelector('input[data-role="' + role + '"]:checked');
+        return checked ? checked.value : '';
+    }
+
+    function problem(entry) {
+        if (!answer(entry, 'classTest')) return 'ক্লাস টেস্ট আবার দেবেন কি না, বাছুন।';
+        if (!entry.part('relevant').value) return 'চলতি কোন কোর্সের সঙ্গে মেলে, বাছুন।';
+        if (entry.part('relevant').value !== SPECIAL && !answer(entry, 'merge')) return 'প্রশ্ন একই কি না, বাছুন।';
+        if (!entry.part('sourceYear').value || !entry.part('sourceTerm').value) return 'কোর্সটি কোন ইয়ার ও টার্মের, বাছুন।';
+        return '';
+    }
+
+    function payload(entry) {
+        const now = semester();
+        const special = entry.part('relevant').value === SPECIAL;
+        const match = special ? null : entry.running[Number(entry.part('relevant').value)];
+        const relevant = {
+            no_relevant_special: special,
+            relevant_course_id: match ? match.id : null,
+            relevant_course_code: match ? match.code : '',
+            relevant_academic_session: match ? match.session : now.session,
+            relevant_year: match ? match.year : now.year,
+            relevant_term: match ? match.term : now.term,
+        };
+        return {
+            course_id: entry.course.id, course_code: entry.course.code, course_name: entry.course.name,
+            ...now,
+            source_year: entry.part('sourceYear').value, source_term: entry.part('sourceTerm').value,
+            ...relevant,
+            students: [{
+                student_id: student.id, remark: entry.part('remark').value,
+                carry_on: answer(entry, 'classTest') === 'no',
+                use_relevant_for_committee: !special && answer(entry, 'merge') === 'yes',
+                ...relevant,
+            }],
+        };
+    }
+
+    function lock(on) {
+        saving = on;
+        $('saveBtn').disabled = on;
+        document.querySelectorAll('#studentSearch, #courseSearch, #studentInfo select, #entries input, #entries select')
+            .forEach(field => { field.disabled = on; });
+    }
+
+    $('saveBtn').addEventListener('click', async () => {
+        if (saving) return;
+        let valid = true;
+        entries.forEach(entry => {
+            const text = problem(entry);
+            entry.part('error').textContent = text;
+            if (text) valid = false;
+        });
+        if (!valid) return showStatus('লাল লেখায় দেখানো ঘরগুলো পূরণ করুন।', 'warning');
+
+        const work = entries.map(entry => [entry, payload(entry)]);
+        const saved = [];
+        lock(true);
+        for (const [entry, body] of work) {
+            try {
+                const response = await fetch(API + '/save', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok || !data.success) throw new Error(data.message || 'সেভ হয়নি।');
+                saved.push(entry.course.code);
+                removeEntry(entry);
+            } catch (error) {
+                entry.part('error').textContent = error.message;
+            }
+        }
+        lock(false);
+        if (entries.length) {
+            showStatus((saved.length ? 'সেভ হয়েছে: ' + saved.join(', ') + '। ' : '') + 'নিচের কোর্সগুলো সেভ হয়নি।', 'danger');
+        } else {
+            showStatus(student.roll + '-এর রিটেক সেভ হয়েছে: ' + saved.join(', '), 'success');
+        }
+    });
+
+    Object.values(run).forEach(select => select.addEventListener('change', semesterChanged));
+    searchBox($('studentSearch'), $('studentResults'), '/api/students', 'students',
+        s => s.roll + ' – ' + s.name + (s.batch ? ' (ব্যাচ ' + s.batch + ')' : ''), pickStudent);
+    searchBox($('courseSearch'), $('courseResults'), '/api/courses', 'courses',
+        c => c.code + ' – ' + c.name + ' (' + [c.year, c.term].filter(Boolean).join(' / ') + ')', pickCourse, curriculum);
+})();
+</script>
+{% endblock %}

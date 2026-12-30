@@ -221,8 +221,7 @@ def test_prefixless_duplicates_are_hidden_from_results(app, client, teacher_user
     assert RStudent.query.count() == 3     # hidden, not deleted
 
 
-@pytest.mark.parametrize('running_term', ['Second', 'First'])
-def test_pg_retake_student_gets_own_name_and_appears_in_marks_entry(app, client, teacher_user, windows, running_term):
+def test_pg_retake_student_gets_own_name_and_appears_in_marks_entry(app, client, teacher_user, windows):
     from user_models import User
 
     window_id = windows['w1_id']
@@ -236,7 +235,7 @@ def test_pg_retake_student_gets_own_name_and_appears_in_marks_entry(app, client,
     db.session.flush()
     db.session.add(StudentCourseRegistration(
         student_id=pg.id, course_code=CODE, course_name='Law of Taxation', credit=4, course_type='Theory',
-        academic_session='2024-25', year='LLM', term=running_term, source_year='LLM', source_term='Second',
+        academic_session='2024-25', year='LLM', term='Second', source_year='LLM', source_term='Second',
         remark='Retake', status='finalized', window_id=window_id,
     ))
     db.session.commit()

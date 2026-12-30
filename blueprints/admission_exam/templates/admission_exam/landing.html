@@ -177,7 +177,7 @@
                     {% for item in published_waiting_lists %}
                     <div class="adm-result-item">
                         <h3>{{ item.list.name }}</h3>
-                        <div class="small text-muted mb-2">{{ item.kind_label }} · merit order · {{ item.count }} candidate(s)</div>
+                        <div class="small text-muted mb-2">{{ item.kind_label }} · {{ item.count }} candidate(s)</div>
                         <div class="adm-cta-row" style="justify-content:flex-start;">
                             <a href="{{ url_for('admission_exam.public_waiting_list', token=cycle.public_token, list_id=item.list.id) }}"
                                class="adm-btn adm-btn-primary adm-btn-sm"><i class="fas fa-eye"></i>View</a>

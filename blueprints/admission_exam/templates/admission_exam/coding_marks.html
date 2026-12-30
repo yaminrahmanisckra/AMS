@@ -15,14 +15,20 @@
     .cm-table tr.cm-focus td { background: #fff8db; }
     .cm-total { font-weight: 700; min-width: 3.5rem; text-align: center; }
     .cm-status { min-height: 1.4rem; }
+    .cm-table select.cm-exsel { max-width: 12rem; font-weight: 400; }
+    .cm-exstate { font-size: .72rem; }
 </style>
 {% endblock %}
 {% block content %}
 <div class="container-fluid my-3" style="max-width: 1400px;">
     <nav aria-label="breadcrumb">
         <ol class="breadcrumb mb-1">
+            {% if committee %}
             <li class="breadcrumb-item"><a href="{{ url_for('admission_exam.index') }}">Admission Exam</a></li>
             <li class="breadcrumb-item"><a href="{{ url_for('admission_exam.coding_dashboard', cycle_id=cycle.id) }}">Coded Scripts</a></li>
+            {% else %}
+            <li class="breadcrumb-item"><a href="{{ url_for('class_management.my_invitations') }}">Invitations</a></li>
+            {% endif %}
             <li class="breadcrumb-item active">Marks by Code</li>
         </ol>
     </nav>
@@ -35,13 +41,24 @@
                 {% else %}
                 <span class="badge bg-secondary">Rolls hidden</span> Enter marks against the code on each script.
                 {% endif %}
+                {% if not committee %}
+                <div class="mt-1">You are the examiner of: <strong>{{ questions|map(attribute='label')|join(', ') or 'no question (it was removed)' }}</strong>.</div>
+                {% endif %}
             </div>
+        </div>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+            <div class="input-group input-group-sm" style="width: 300px;">
+                <span class="input-group-text" title="Exam title printed at the top of the PDF">PDF title</span>
+                <input type="text" class="form-control" id="cm-pdf-title" maxlength="150" value="{{ cycle.name }}">
+            </div>
+            <a href="{{ url_for('admission_exam.coding_marks_pdf', cycle_id=cycle.id) }}" class="btn btn-outline-primary btn-sm cm-export" data-kind="pdf"
+               title="{{ 'Roll order, with rolls' if revealed and committee else 'Marks by code; rolls are not shown' }}"><i class="fas fa-file-pdf me-1"></i>PDF</a>
+            <a href="{{ url_for('admission_exam.coding_marks_xlsx', cycle_id=cycle.id) }}" class="btn btn-outline-success btn-sm cm-export" data-kind="xlsx"
+               title="{{ 'Roll order, with rolls' if revealed and committee else 'Marks by code; rolls are not shown' }}"><i class="fas fa-file-excel me-1"></i>Excel</a>
         </div>
         {% if is_chair %}
         <div class="d-flex flex-wrap gap-2">
             {% if revealed %}
-            <a href="{{ url_for('admission_exam.coding_marks_pdf', cycle_id=cycle.id) }}" class="btn btn-outline-primary btn-sm"><i class="fas fa-file-pdf me-1"></i>PDF</a>
-            <a href="{{ url_for('admission_exam.coding_marks_xlsx', cycle_id=cycle.id) }}" class="btn btn-outline-success btn-sm"><i class="fas fa-file-excel me-1"></i>Excel</a>
             <a href="{{ url_for('admission_exam.candidates_list', cycle_id=cycle.id) }}" class="btn btn-outline-dark btn-sm"><i class="fas fa-users me-1"></i>Candidates &amp; viva selection</a>
             <form method="POST" action="{{ url_for('admission_exam.coding_hide', cycle_id=cycle.id) }}"
                   onsubmit="return confirm('Hide the rolls again and unlock the marks?');">
@@ -67,7 +84,7 @@
     {% endif %}
 
     <div class="d-flex flex-wrap gap-2 align-items-end mb-2">
-        {% if not revealed %}
+        {% if not revealed and committee %}
         <button type="button" class="btn btn-outline-primary btn-sm" id="cm-add-q"><i class="fas fa-plus me-1"></i>Add Question</button>
         {% endif %}
         <div style="max-width: 420px; width: 100%;">
@@ -102,7 +119,8 @@
     </div>
     <p class="small text-muted mt-2">
         Rows are the codes of scripts linked in the hall. To mark a script that is not in the list, type or scan its code in "Enter a script code".
-        Marks save automatically. Totals are added up by the server.
+        Marks save automatically. {% if committee %}Totals are added up by the server.
+        Under each question you can invite a teacher to mark it; until they accept, or if no one is chosen, the committee enters those marks.{% endif %}
     </p>
 </div>
 {% endblock %}
@@ -113,6 +131,11 @@
     var SAVE_URL = {{ url_for('admission_exam.coding_marks_autosave', cycle_id=cycle.id)|tojson }};
     var CHECK_URL = {{ url_for('admission_exam.coding_check_code', cycle_id=cycle.id)|tojson }};
     var LOCKED = {{ revealed|tojson }};
+    var COMMITTEE = {{ committee|tojson }};
+    var EXAMINER_URL = {{ url_for('admission_exam.coding_set_examiner', cycle_id=cycle.id)|tojson }};
+    var examiners = {{ examiners|tojson }};
+    var examinerChoices = {{ examiner_choices|tojson }};
+    var EDIT_LAYOUT = COMMITTEE && !LOCKED;
     var SHOW_PEOPLE = {{ show_people|tojson }};
     var SORT_KEY = 'ams_coding_sort_{{ cycle.id }}';
     var questions = {{ questions|tojson }};
@@ -121,8 +144,10 @@
     var head = document.getElementById('cm-head');
     var body = document.getElementById('cm-body');
     var statusEl = document.getElementById('cm-status');
-    var dirty = {};
+    var dirty = {};          // code -> {'qid|pid': true}: only changed marks are sent
+    var layoutDirty = false; // questions, parts or allocations changed (committee)
     var saveTimer = null;
+    var saving = null;
     var seq = 0;
 
     function uid(prefix) { seq += 1; return prefix + Date.now().toString(36) + seq; }
@@ -178,7 +203,7 @@
         lead.forEach(function (label) { r1.appendChild(el('th', { rowspan: '2' }, label)); });
         questions.forEach(function (q, qi) {
             var th = el('th', { colspan: String(q.parts.length), 'class': 'text-center' });
-            if (LOCKED) {
+            if (!EDIT_LAYOUT) {
                 th.textContent = q.label;
             } else {
                 var wrap = el('div', { 'class': 'd-flex gap-1 justify-content-center align-items-center' });
@@ -206,12 +231,16 @@
                 });
                 wrap.appendChild(input); wrap.appendChild(addPart); wrap.appendChild(del);
                 th.appendChild(wrap);
+                th.appendChild(examinerPicker(q));
+            }
+            if (COMMITTEE && LOCKED && examiners[q.id]) {
+                th.appendChild(el('div', { 'class': 'small text-muted fw-normal' }, 'Examiner: ' + examiners[q.id].name));
             }
             r1.appendChild(th);
             q.parts.forEach(function (p, pi) {
                 var pth = el('th', { 'class': 'text-center' });
                 var box = el('div', { 'class': 'd-flex gap-1 justify-content-center align-items-center' });
-                if (LOCKED) {
+                if (!EDIT_LAYOUT) {
                     box.textContent = (p.label === 'Marks' ? '' : p.label + ' ') + '(' + (p.allocated == null ? '–' : p.allocated) + ')';
                 } else {
                     if (q.parts.length > 1) {
@@ -242,7 +271,7 @@
                 r2.appendChild(pth);
             });
         });
-        r1.appendChild(el('th', { rowspan: '2', 'class': 'text-center' }, 'Total'));
+        if (COMMITTEE) r1.appendChild(el('th', { rowspan: '2', 'class': 'text-center' }, 'Total'));
         head.appendChild(r1); head.appendChild(r2);
     }
 
@@ -297,7 +326,8 @@
                         check();
                         var t = rowTotal(row);
                         totalCell.textContent = t === null ? '' : t;
-                        dirty[row.code] = true;
+                        dirty[row.code] = dirty[row.code] || {};
+                        dirty[row.code][q.id + '|' + p.id] = true;
                         scheduleSave();
                     });
                     input.addEventListener('keydown', function (e) {
@@ -313,7 +343,7 @@
             });
             var t = rowTotal(row);
             totalCell.textContent = t === null ? '' : t;
-            tr.appendChild(totalCell);
+            if (COMMITTEE) tr.appendChild(totalCell);
             body.appendChild(tr);
         });
         if (!rows.length) {
@@ -324,26 +354,32 @@
     }
 
     function structureChanged(rerender) {
-        rows.forEach(function (r) { dirty[r.code] = true; });
+        // The server carries the stored marks over renames by id: no need to resend every row.
+        layoutDirty = true;
         renderHead();
         renderBody();
         scheduleSave();
     }
 
+    function hasDirty() { return layoutDirty || Object.keys(dirty).length > 0; }
+
     function payload() {
-        return {
-            questions: questions.map(function (q) {
+        var cells = [];
+        Object.keys(dirty).forEach(function (code) {
+            var row = rows.filter(function (r) { return r.code === code; })[0];
+            if (!row) return;
+            Object.keys(dirty[code]).forEach(function (key) {
+                var ids = key.split('|');
+                cells.push({ code: code, q: ids[0], p: ids[1], v: (row.marks[ids[0]] || {})[ids[1]] || '' });
+            });
+        });
+        var data = { cells: cells };
+        if (COMMITTEE && layoutDirty) {
+            data.questions = questions.map(function (q) {
                 return { id: q.id, label: q.label, parts: q.parts.map(function (p) { return { id: p.id, label: p.label, allocated: p.allocated }; }) };
-            }),
-            rows: rows.filter(function (r) { return dirty[r.code]; }).map(function (r) {
-                var marks = {};
-                questions.forEach(function (q) {
-                    marks[q.label] = {};
-                    q.parts.forEach(function (p) { marks[q.label][p.label] = (r.marks[q.id] || {})[p.id] || ''; });
-                });
-                return { code: r.code, marks: marks };
-            })
-        };
+            });
+        }
+        return data;
     }
 
     function scheduleSave() {
@@ -354,25 +390,91 @@
     }
 
     function save() {
-        var sent = Object.keys(dirty);
+        clearTimeout(saveTimer);
+        if (saving) return saving.then(function () { return hasDirty() ? save() : true; });
+        if (!hasDirty()) return Promise.resolve(true);
+        var data = payload();
+        var sentLayout = !!data.questions;
         status('Saving…');
-        fetch(SAVE_URL, {
+        saving = fetch(SAVE_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            body: JSON.stringify(payload()),
+            body: JSON.stringify(data),
             credentials: 'same-origin'
         }).then(function (resp) {
             return resp.json().catch(function () { return { ok: false, message: 'Server error' }; });
-        }).then(function (data) {
-            if (data.ok) {
-                sent.forEach(function (code) { delete dirty[code]; });
-                status('✓ Saved', true);
-            } else {
-                status('✗ ' + (data.message || 'Save failed').split('\n').slice(0, 3).join(' · '), false);
+        }).then(function (reply) {
+            if (reply.ok) {
+                // Clear only what was sent and has not been typed over since.
+                data.cells.forEach(function (c) {
+                    var row = rows.filter(function (r) { return r.code === c.code; })[0];
+                    var now = row ? ((row.marks[c.q] || {})[c.p] || '') : '';
+                    if (dirty[c.code] && now === c.v) {
+                        delete dirty[c.code][c.q + '|' + c.p];
+                        if (!Object.keys(dirty[c.code]).length) delete dirty[c.code];
+                    }
+                });
+                if (sentLayout) layoutDirty = false;
+                status(reply.refused ? '⚠ ' + reply.message : '✓ Saved', reply.refused ? false : true);
+                return true;
             }
+            status('✗ ' + (reply.message || 'Save failed').split('\n').slice(0, 3).join(' · '), false);
+            return false;
         }).catch(function () {
             status('✗ No network — changes will be sent with the next edit', false);
+            return false;
+        }).then(function (ok) { saving = null; return ok; });
+        return saving;
+    }
+
+    function examinerPicker(q) {
+        var box = el('div', { 'class': 'mt-1 d-flex flex-column align-items-center gap-1' });
+        var sel = el('select', { 'class': 'form-select form-select-sm cm-exsel', 'aria-label': 'Examiner for ' + q.label });
+        sel.appendChild(el('option', { value: '' }, 'Examiner: committee'));
+        var current = examiners[q.id];
+        examinerChoices.forEach(function (t) {
+            var opt = el('option', { value: String(t.id) }, t.name);
+            if (current && current.user === t.id) opt.selected = true;
+            sel.appendChild(opt);
         });
+        var state = el('span', { 'class': 'cm-exstate' });
+        function showState(ex) {
+            var map = { invited: ['bg-warning text-dark', 'Invited'], accepted: ['bg-success', 'Accepted'], declined: ['bg-danger', 'Declined — choose another'] };
+            var s = ex && map[ex.status];
+            state.className = 'cm-exstate badge ' + (s ? s[0] : '');
+            state.textContent = s ? s[1] : '';
+        }
+        showState(current);
+        sel.addEventListener('change', function () {
+            var userId = sel.value ? Number(sel.value) : 0;
+            var who = sel.options[sel.selectedIndex].text;
+            if (userId && !confirm('Invite ' + who + ' to mark ' + q.label + '? An invitation goes to their Invitations page.')) {
+                sel.value = current ? String(current.user) : ''; return;
+            }
+            sel.disabled = true;
+            save().then(function () {
+                return fetch(EXAMINER_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    body: JSON.stringify({ question_id: q.id, user_id: userId }),
+                    credentials: 'same-origin'
+                });
+            }).then(function (resp) { return resp.json(); }).then(function (reply) {
+                sel.disabled = false;
+                if (!reply.ok) { status('✗ ' + reply.message, false); sel.value = current ? String(current.user) : ''; return; }
+                current = reply.examiner || null;
+                if (current) examiners[q.id] = current; else delete examiners[q.id];
+                showState(current);
+                status(current ? '✓ Invitation sent to ' + current.name : '✓ The committee marks ' + q.label, true);
+            }).catch(function () {
+                sel.disabled = false;
+                sel.value = current ? String(current.user) : '';
+                status('✗ No network', false);
+            });
+        });
+        box.appendChild(sel);
+        box.appendChild(state);
+        return box;
     }
 
     function focusRow(code) {
@@ -466,10 +568,38 @@
         });
     }
 
+    // PDF title: remembered per exam; the covers' title is the first suggestion.
+    var titleInput = document.getElementById('cm-pdf-title');
+    var TITLE_KEY = 'ams_marks_pdf_title_{{ cycle.id }}';
+    try {
+        var coverText = JSON.parse(localStorage.getItem('ams_cover_text_{{ cycle.id }}') || 'null');
+        var saved = localStorage.getItem(TITLE_KEY) || (coverText && coverText.title);
+        if (saved) titleInput.value = saved;
+    } catch (err) { /* keep the exam name */ }
+    titleInput.addEventListener('change', function () { localStorage.setItem(TITLE_KEY, titleInput.value.trim()); });
+
+    document.querySelectorAll('a.cm-export').forEach(function (link) {
+        link.addEventListener('click', function (e) {
+            e.preventDefault();
+            var href = link.getAttribute('href');
+            var params = [];
+            if (link.dataset.kind === 'pdf' && titleInput.value.trim()) {
+                params.push('title=' + encodeURIComponent(titleInput.value.trim()));
+            }
+            if (sortSel) params.push('sort=' + encodeURIComponent(sortSel.value));
+            if (params.length) href += '?' + params.join('&');
+            if (!hasDirty()) { window.location.href = href; return; }
+            save().then(function (ok) {
+                if (ok) window.location.href = href;
+                else alert('Some marks could not be saved. Fix them, then download again.');
+            });
+        });
+    });
+
     var revealForm = document.getElementById('cm-reveal-form');
     if (revealForm) {
         revealForm.addEventListener('submit', function (e) {
-            if (Object.keys(dirty).length) {
+            if (hasDirty()) {
                 e.preventDefault();
                 alert('Some marks are not saved yet. Wait for "Saved" and try again.');
                 return;
@@ -481,7 +611,7 @@
     }
 
     window.addEventListener('beforeunload', function (e) {
-        if (Object.keys(dirty).length && !LOCKED) { e.preventDefault(); e.returnValue = ''; }
+        if (hasDirty() && !LOCKED) { e.preventDefault(); e.returnValue = ''; }
     });
 
     renderHead();

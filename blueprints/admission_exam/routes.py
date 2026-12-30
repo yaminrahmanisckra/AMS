@@ -3568,11 +3568,19 @@ def _admission_exam_committee_title(cycle):
     return f'Chairman, {program} Admission Examination Committee {year}'
 
 
-def _render_named_candidate_list_pdf(cycle, *, list_title, list_subtitle, candidates, kind='list'):
-    """HTML → PDF for any named candidate list (eligible / selected / waiting)."""
+def _render_named_candidate_list_pdf(cycle, *, list_title, list_subtitle, candidates, kind='list',
+                                     rank_of=None, roll_order=False, marks_columns=False):
+    """HTML → PDF for any named candidate list (eligible / selected / waiting).
+
+    ``rank_of`` ({candidate id: merit rank}) prints the merit rank when the
+    list is not in merit order; without it the column is the row number.
+    ``roll_order`` lists in roll order: the first column is SL, not Merit.
+    ``marks_columns`` adds the written marks and a blank Viva Marks column (viva list).
+    """
     from utils.timezone import format_bd
 
     chair = _exam_committee_chairman_for_pdf(cycle)
+    title = _admission_exam_committee_title(cycle)
     html = render_template(
         'admission_exam/result_list_pdf.html',
         cycle=cycle,
@@ -3580,13 +3588,49 @@ def _render_named_candidate_list_pdf(cycle, *, list_title, list_subtitle, candid
         list_title=list_title,
         list_subtitle=list_subtitle,
         candidates=candidates,
+        rank_of=rank_of,
+        roll_order=roll_order,
+        marks_columns=marks_columns,
         tenant=current_tenant(),
         generated_at=format_bd(datetime.utcnow(), '%d-%m-%Y, %I:%M %p'),
         logo_data_uri=_ku_logo_data_uri_for_list_pdf(),
         chairman_name=chair['name'],
-        chairman_designation=_admission_exam_committee_title(cycle),
+        chairman_designation=title,
+        committee_signers=_committee_signers_for_pdf(cycle),
+        committee_label=title.split(', ', 1)[-1],
     )
     return _write_pdf(html)
+
+
+def _committee_signers_for_pdf(cycle):
+    """[{name, designation, role}] for every committee member: chairman, members, then officers.
+
+    Designation comes from the member's teacher profile, when linked.
+    """
+    from blueprints.class_management.models import Teacher
+
+    try:
+        members = AdmissionCommitteeMember.query.filter_by(cycle_id=cycle.id).all()
+    except Exception:
+        db.session.rollback()
+        return []
+    order = {'chairman': 0, 'member': 1, 'officer': 2}
+    members.sort(key=lambda m: (order.get(m.position, 3), m.id))
+    signers = []
+    for m in members:
+        user = getattr(m, 'user', None)
+        if not user:
+            continue
+        designation = ''
+        if getattr(user, 'teacher_id', None):
+            teacher = Teacher.query.get(user.teacher_id)
+            designation = (getattr(teacher, 'designation', None) or '') if teacher else ''
+        signers.append({
+            'name': (getattr(user, 'full_name', None) or '').strip(),
+            'designation': designation.strip(),
+            'role': (m.position or 'member').title(),
+        })
+    return signers
 
 
 def _render_result_list_pdf(cycle, kind):
@@ -3691,6 +3735,37 @@ def _candidate_merit_memberships(candidate, *, published_only=True):
     return rows
 
 
+def _candidate_visible_status(candidate, published_memberships):
+    """Status the applicant may see: a list status (viva / waiting / selected)
+    only once a list that gives it is published; before that, 'eligible'."""
+    status = candidate.application_status
+    if status not in MERIT_STATUS_RANK:
+        return status
+    shown = None
+    for row in published_memberships:
+        s = MERIT_LIST_STATUS.get(row['kind'])
+        if s and (shown is None or MERIT_STATUS_RANK.index(s) > MERIT_STATUS_RANK.index(shown)):
+            shown = s
+    return shown or 'eligible'
+
+
+def _list_rows_in_order(cycle, waiting_list):
+    """merit_rows() in the list's display order (merit rank, or roll number)."""
+    rows = waiting_list.merit_rows()
+    if waiting_list.order_key == 'roll':
+        by_roll = _sort_by_roll(cycle, [r['candidate'] for r in rows])
+        place = {c.id: i for i, c in enumerate(by_roll)}
+        rows.sort(key=lambda r: place[r['candidate'].id])
+    return rows
+
+
+def _list_in_order(cycle, waiting_list):
+    """(candidates in display order, None): no merit rank leaves the committee pages."""
+    rows = _list_rows_in_order(cycle, waiting_list)
+    # Merit ranks are never printed or published: the first column is SL.
+    return [r['candidate'] for r in rows], None
+
+
 def _merit_list_export_filename(waiting_list, ext):
     slug = re.sub(r'[^A-Za-z0-9_-]+', '_', waiting_list.name or waiting_list.kind_key)
     stamp = datetime.utcnow().strftime('%Y%m%d')
@@ -3705,7 +3780,7 @@ def _build_merit_list_xlsx(cycle, waiting_list):
     ws = wb.active
     title = waiting_list.name or waiting_list.kind_label
     ws.title = (title[:28] or 'List')
-    headers = ['Merit Rank', 'Roll No.', 'Application ID', 'Name', 'Phone']
+    headers = ['SL', 'Roll No.', 'Application ID', 'Name', 'Phone']
     ws.append([cycle.name])
     ws.append([f'{waiting_list.kind_label}: {title}'])
     ws.append([])
@@ -3721,10 +3796,10 @@ def _build_merit_list_xlsx(cycle, waiting_list):
         cell.font = header_font
         cell.fill = fill
         cell.border = thin
-    for row in waiting_list.merit_rows():
+    for sl, row in enumerate(_list_rows_in_order(cycle, waiting_list), start=1):
         c = row['candidate']
         ws.append([
-            row['rank'],
+            sl,
             c.roll_no or '',
             c.application_id,
             c.full_name,
@@ -3781,13 +3856,13 @@ def _build_merit_list_docx(cycle, waiting_list):
 
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.add_run(f'Total: {len(waiting_list.merit_rows())} · Ordered by merit rank').font.size = Pt(9)
+    rows = _list_rows_in_order(cycle, waiting_list)
+    p.add_run(f'Total: {len(rows)}').font.size = Pt(9)
 
-    rows = waiting_list.merit_rows()
     table = doc.add_table(rows=1 + len(rows), cols=4)
     table.style = 'Table Grid'
     hdr = table.rows[0].cells
-    for i, label in enumerate(['Merit Rank', 'Roll No.', 'Application ID', 'Name']):
+    for i, label in enumerate(['SL', 'Roll No.', 'Application ID', 'Name']):
         hdr[i].text = label
         for paragraph in hdr[i].paragraphs:
             for run in paragraph.runs:
@@ -3796,7 +3871,7 @@ def _build_merit_list_docx(cycle, waiting_list):
     for i, row in enumerate(rows, start=1):
         c = row['candidate']
         cells = table.rows[i].cells
-        cells[0].text = str(row['rank'])
+        cells[0].text = str(i)
         cells[1].text = c.roll_no or '—'
         cells[2].text = c.application_id or ''
         cells[3].text = c.full_name or ''
@@ -4104,14 +4179,15 @@ def public_waiting_list(token, list_id):
     if not waiting_list.is_list_published:
         flash('This waiting list has not been published yet.', 'warning')
         return redirect(url_for('admission_exam.landing', token=token))
-    candidates = waiting_list.ordered_candidates()
+    candidates, rank_of = _list_in_order(cycle, waiting_list)
     return render_template(
         'admission_exam/public_result_list.html',
         cycle=cycle,
         kind=waiting_list.kind_key,
         list_title=waiting_list.name,
-        list_subtitle=f'{waiting_list.kind_label} · merit order',
+        list_subtitle=waiting_list.kind_label,
         candidates=candidates,
+        rank_of=rank_of,
         candidate=_current_candidate(token),
         pdf_url=url_for(
             'admission_exam.public_waiting_list_pdf',
@@ -4119,7 +4195,7 @@ def public_waiting_list(token, list_id):
             list_id=waiting_list.id,
         ),
         back_url=url_for('admission_exam.landing', token=cycle.public_token),
-        show_merit_rank=True,
+        show_merit_rank=False,
     )
 
 
@@ -4142,13 +4218,16 @@ def public_waiting_list_pdf(token, list_id):
     if blocked:
         flash('Too many downloads. Please try again later.', 'warning')
         return reject_too_many(blocked)
+    candidates, rank_of = _list_in_order(cycle, waiting_list)
     try:
         pdf_bytes = _render_named_candidate_list_pdf(
             cycle,
             list_title=waiting_list.name,
-            list_subtitle=f'{waiting_list.kind_label} (merit order)',
-            candidates=waiting_list.ordered_candidates(),
+            list_subtitle=waiting_list.kind_label,
+            candidates=candidates,
             kind=waiting_list.kind_key,
+            rank_of=rank_of,
+            roll_order=waiting_list.order_key == 'roll',
         )
     except Exception as e:
         current_app.logger.exception(
@@ -4676,6 +4755,7 @@ def candidate_dashboard(cycle, candidate):
         'admission_exam/candidate_dashboard.html',
         cycle=cycle,
         candidate=candidate,
+        visible_status=_candidate_visible_status(candidate, my_merit),
         can_download_admit=can_download,
         extra=extra,
         academic_rows=academic_display_rows(extra),
@@ -6819,6 +6899,10 @@ def waiting_list_detail(cycle, list_id):
         .order_by(AdmissionWaitingListMember.position, AdmissionWaitingListMember.id)
         .all()
     )
+    if waiting_list.order_key == 'roll':
+        place = {c.id: i for i, c in enumerate(
+            _sort_by_roll(cycle, [m.candidate for m in members if m.candidate]))}
+        members.sort(key=lambda m: place.get(m.candidate_id, len(place)))
     member_ids = {m.candidate_id for m in members}
     available = (
         AdmissionCandidate.query
@@ -6834,6 +6918,24 @@ def waiting_list_detail(cycle, list_id):
         members=members,
         available_candidates=available,
     )
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/waiting-list/<int:list_id>/order', methods=['POST'])
+@login_required
+@cycle_access_required
+def waiting_list_order(cycle, list_id):
+    """Show, publish and print the list in merit order or roll order."""
+    waiting_list = _waiting_list_for_cycle(cycle, list_id)
+    order = (request.form.get('order') or '').strip().lower()
+    if order not in ('merit', 'roll'):
+        flash('Choose merit order or roll order.', 'danger')
+    else:
+        waiting_list.display_order = order
+        db.session.commit()
+        flash(f'List now in {waiting_list.order_label}.', 'success')
+    return redirect(url_for(
+        'admission_exam.waiting_list_detail', cycle_id=cycle.id, list_id=list_id
+    ))
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/waiting-list/<int:list_id>/rename', methods=['POST'])
@@ -6890,13 +6992,22 @@ def waiting_list_publish(cycle, list_id):
 @cycle_access_required
 def export_waiting_list_pdf(cycle, list_id):
     waiting_list = _waiting_list_for_cycle(cycle, list_id)
+    candidates, rank_of = _list_in_order(cycle, waiting_list)
+    if waiting_list.order_key == 'merit':
+        # Committee PDF in merit order: the first column is the merit rank.
+        rank_of = {r['candidate'].id: r['rank'] for r in _list_rows_in_order(cycle, waiting_list)}
+    # Optional for the viva list: written marks plus a blank column for the viva marks.
+    marks_columns = waiting_list.kind_key == 'viva' and request.args.get('marks') == '1'
     try:
         pdf_bytes = _render_named_candidate_list_pdf(
             cycle,
             list_title=waiting_list.name,
-            list_subtitle=f'{waiting_list.kind_label} (merit order)',
-            candidates=waiting_list.ordered_candidates(),
+            list_subtitle=waiting_list.kind_label,
+            candidates=candidates,
             kind=waiting_list.kind_key,
+            rank_of=rank_of,
+            roll_order=waiting_list.order_key == 'roll',
+            marks_columns=marks_columns,
         )
     except Exception as e:
         current_app.logger.exception(
@@ -7035,6 +7146,23 @@ def waiting_list_members(cycle, list_id):
         db.session.commit()
         _renumber_waiting_list(waiting_list)
         db.session.commit()
+        return redirect(detail)
+
+    if action == 'rank_by_marks':
+        # Merit = marks, highest first: written marks for the viva list, total for the others.
+        field = 'written' if waiting_list.kind_key == 'viva' else 'total'
+        members = [m for m in waiting_list.ordered_members() if m.candidate]
+        place = {c.id: i for i, c in enumerate(_sort_by_roll(cycle, [m.candidate for m in members]))}
+
+        def key(m):
+            score = _candidate_mark_value(m.candidate, field)
+            return (score is None, -(score or 0), place[m.candidate_id])
+
+        for i, m in enumerate(sorted(members, key=key), start=1):
+            m.position = i
+        db.session.commit()
+        label = 'written marks' if field == 'written' else 'total marks'
+        flash(f'Merit set by {label}, highest first. Candidates without marks go last.', 'success')
         return redirect(detail)
 
     flash('Unknown waiting-list action.', 'danger')

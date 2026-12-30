@@ -345,7 +345,7 @@ def test_dashboard_and_cycle_link_render(app, client, seeded):
 
     _login(client, 'invig')
     page = client.get(f'/admission-exam/cycle/{cycle_id}/coding').get_data(as_text=True)
-    assert 'Link Code to Roll' in page and 'Print answer script covers' not in page
+    assert 'Link Code to Roll' in page and 'Print answer script covers' in page  # every member may print covers
     assert 'SECRET NAME' not in page
 
     _login(client, 'chair')
@@ -599,3 +599,362 @@ def test_cover_title_and_instructions_come_from_the_form(app, client, seeded):
     assert 'LL.M. Admission Test 2026-27' in text and 'Written Examination' in text
     assert 'Bring your admit card.' in text and 'Mobile phones are not allowed.' in text
     assert "Invigilator's signature" in text and "Candidate's signature" not in text
+
+
+# --- An examiner per question ------------------------------------------------
+
+def _teacher_user(app, username, short):
+    from blueprints.class_management.models import Teacher
+    with app.app_context():
+        teacher = Teacher(name=username.title() + ' Teacher', short_name=short)
+        db.session.add(teacher)
+        db.session.flush()
+        user = _user(username)
+        user.teacher_id = teacher.id
+        db.session.commit()
+        return user.id
+
+
+def _sheet(app, cycle_id):
+    with app.app_context():
+        data = json.loads(AdmissionWrittenSheet.query.filter_by(cycle_id=cycle_id).first().marks_data)
+        return {r['code']: r for r in data['rows']}, data['questions']
+
+
+def _invite(app, client, cycle_id, question_id, user_id):
+    _login(client, 'chair')
+    return client.post(f'/admission-exam/cycle/{cycle_id}/coding/examiner',
+                       json={'question_id': question_id, 'user_id': user_id})
+
+
+def _invite_id(app, user_id):
+    from blueprints.admission_exam.models import AdmissionQuestionExaminer
+    with app.app_context():
+        return AdmissionQuestionExaminer.query.filter_by(user_id=user_id).order_by(
+            AdmissionQuestionExaminer.id.desc()).first().id
+
+
+def test_invited_examiner_marks_only_their_question_after_accepting(app, client, seeded, windows):
+    cycle_id, a, b, _spare = _ready(app, client, seeded)
+    q2_user = _teacher_user(app, 'qtwo', 'QT')
+    url = f'/admission-exam/cycle/{cycle_id}/coding/marks/auto-save'
+    _login(client, 'chair')
+    client.post(url, json={'questions': QUESTIONS, 'cells': [{'code': a, 'q': 'q1', 'p': 'p1', 'v': '12'}]})
+
+    resp = _invite(app, client, cycle_id, 'q2', q2_user)
+    assert resp.status_code == 200 and resp.get_json()['examiner']['status'] == 'invited'
+
+    login_client(client, 'qtwo', role='teacher', window_id=windows['w1_id'])
+    # Not accepted yet: no access to the marks.
+    assert client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks').status_code == 403
+    inv_page = client.get('/class-management/invitations').get_data(as_text=True)
+    assert 'Admission Exam Marking Invitations' in inv_page and 'Question 2' in inv_page
+    invite_id = _invite_id(app, q2_user)
+    accepted = client.post(f'/admission-exam/examiner-invite/{invite_id}/accept')
+    assert accepted.status_code == 302 and '/coding/marks' in accepted.headers['Location']
+
+    page = client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks').get_data(as_text=True)
+    assert 'Question 2' in page and '"Question 1"' not in page and '"12"' not in page
+    assert 'Add Question' not in page and 'SECRET NAME' not in page
+
+    # Their own question saves; another question is refused; the layout cannot change.
+    ok = client.post(url, json={'cells': [{'code': a, 'q': 'q2', 'p': 'p3', 'v': '25'}]}).get_json()
+    assert ok['ok'] and 'totals' not in ok
+    refused = client.post(url, json={
+        'questions': [{'id': 'q2', 'label': 'Hacked', 'parts': [{'id': 'p3', 'label': 'Marks', 'allocated': 99}]}],
+        'cells': [{'code': a, 'q': 'q1', 'p': 'p1', 'v': '1'}],
+    }).get_json()
+    assert refused['refused'] == 1
+    rows, questions = _sheet(app, cycle_id)
+    assert [q['label'] for q in questions] == ['Question 1', 'Question 2']
+    assert rows[a]['marks'] == {'Question 1': {'a': '12', 'b': ''}, 'Question 2': {'Marks': '25'}}
+    assert rows[a]['total'] == 37
+
+
+def test_committee_and_examiner_saves_do_not_overwrite_each_other(app, client, seeded):
+    cycle_id, a, b, _spare = _ready(app, client, seeded)
+    q2_user = _teacher_user(app, 'qtwo', 'QT')
+    url = f'/admission-exam/cycle/{cycle_id}/coding/marks/auto-save'
+    _login(client, 'chair')
+    client.post(url, json={'questions': QUESTIONS, 'cells': []})
+    _invite(app, client, cycle_id, 'q2', q2_user)
+    _login(client, 'qtwo')
+    client.post(f'/admission-exam/examiner-invite/{_invite_id(app, q2_user)}/accept')
+    client.post(url, json={'cells': [{'code': a, 'q': 'q2', 'p': 'p3', 'v': '20'}]})
+    # The committee page was opened before; it sends only the cell it changed.
+    _login(client, 'chair')
+    client.post(url, json={'cells': [{'code': a, 'q': 'q1', 'p': 'p2', 'v': '4'}]})
+    rows, _q = _sheet(app, cycle_id)
+    assert rows[a]['marks'] == {'Question 1': {'a': '', 'b': '4'}, 'Question 2': {'Marks': '20'}}
+
+
+def test_renaming_a_question_keeps_its_marks_and_removing_it_cancels_the_invite(app, client, seeded):
+    from blueprints.admission_exam.models import AdmissionQuestionExaminer
+    cycle_id, a, b, _spare = _ready(app, client, seeded)
+    q2_user = _teacher_user(app, 'qtwo', 'QT')
+    url = f'/admission-exam/cycle/{cycle_id}/coding/marks/auto-save'
+    _login(client, 'chair')
+    client.post(url, json={'questions': QUESTIONS, 'cells': [{'code': a, 'q': 'q2', 'p': 'p3', 'v': '18'}]})
+    _invite(app, client, cycle_id, 'q2', q2_user)
+    renamed = [QUESTIONS[0], dict(QUESTIONS[1], label='Q2 (Contract)')]
+    client.post(url, json={'questions': renamed, 'cells': []})
+    rows, _q = _sheet(app, cycle_id)
+    assert rows[a]['marks']['Q2 (Contract)'] == {'Marks': '18'}
+    with app.app_context():
+        assert AdmissionQuestionExaminer.query.filter_by(user_id=q2_user).first().status == 'invited'
+
+    client.post(url, json={'questions': [QUESTIONS[0]], 'cells': []})
+    with app.app_context():
+        assert AdmissionQuestionExaminer.query.filter_by(user_id=q2_user).first().status == 'cancelled'
+
+
+def test_declined_invite_shows_to_committee_and_examiners_must_be_teachers(app, client, seeded):
+    cycle_id, a, b, _spare = _ready(app, client, seeded)
+    q2_user = _teacher_user(app, 'qtwo', 'QT')
+    _login(client, 'chair')
+    client.post(f'/admission-exam/cycle/{cycle_id}/coding/marks/auto-save', json={'questions': QUESTIONS, 'cells': []})
+    with app.app_context():
+        no_teacher = User.query.filter_by(username='member').first().id
+    assert _invite(app, client, cycle_id, 'q2', no_teacher).status_code == 400
+    assert _invite(app, client, cycle_id, 'nope', q2_user).status_code == 404
+    _invite(app, client, cycle_id, 'q2', q2_user)
+    _login(client, 'member')
+    assert client.post(f'/admission-exam/examiner-invite/{_invite_id(app, q2_user)}/accept').status_code == 403
+    _login(client, 'qtwo')
+    client.post(f'/admission-exam/examiner-invite/{_invite_id(app, q2_user)}/decline')
+    assert client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks').status_code == 403
+    _login(client, 'chair')
+    page = client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks').get_data(as_text=True)
+    assert '"status": "declined"' in page and 'Qtwo' in page
+
+
+def test_marks_exports_before_reveal_show_codes_only(app, client, seeded):
+    from openpyxl import load_workbook
+    import io as _io
+
+    cycle_id, a, b, _spare = _ready(app, client, seeded)
+    q2_user = _teacher_user(app, 'qtwo', 'QT')
+    url = f'/admission-exam/cycle/{cycle_id}/coding/marks/auto-save'
+    _login(client, 'chair')
+    client.post(url, json={'questions': QUESTIONS, 'cells': [
+        {'code': a, 'q': 'q1', 'p': 'p1', 'v': '12'}, {'code': a, 'q': 'q2', 'p': 'p3', 'v': '20'},
+    ]})
+    xlsx = client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks.xlsx')
+    assert xlsx.status_code == 200
+    ws = load_workbook(_io.BytesIO(xlsx.data)).active
+    rows = [[c.value for c in r] for r in ws.iter_rows()]
+    assert rows[0] == ['SL', 'Code', 'Question 1 (a)', 'Question 1 (b)', 'Question 2', 'Total']
+    assert [display_code(a), 12, None, 20, 32] == rows[1][1:] or rows[2][1:] == [display_code(a), 12, None, 20, 32]
+    assert 'SECRET NAME' not in json.dumps(rows) and '101' not in json.dumps(rows)
+    assert client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks.pdf').status_code == 200
+
+    # An invited examiner downloads only their question, without totals.
+    _invite(app, client, cycle_id, 'q2', q2_user)
+    _login(client, 'qtwo')
+    assert client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks.xlsx').status_code == 403
+    client.post(f'/admission-exam/examiner-invite/{_invite_id(app, q2_user)}/accept')
+    ws = load_workbook(_io.BytesIO(client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks.xlsx').data)).active
+    rows = [[c.value for c in r] for r in ws.iter_rows()]
+    assert rows[0] == ['SL', 'Code', 'Question 2']
+    assert client.get(f'/admission-exam/cycle/{cycle_id}/coding/marks.pdf').status_code == 200
+
+
+def test_export_lines_follow_the_page_sort():
+    from blueprints.admission_exam.coding_routes import _sort_export_lines
+    lines = [[1, 'AAA', 'R1', 5.0, 5.0], [2, 'CCC', 'R2', 9.0, 9.0], [3, 'BBB', 'R3', None, None]]
+    by_total = _sort_export_lines([l[:] for l in lines], 'total', True, True)
+    assert [l[1] for l in by_total] == ['CCC', 'AAA', 'BBB']   # high first, blank last
+    assert [l[0] for l in by_total] == [1, 2, 3]               # SL renumbered
+    by_code = _sort_export_lines([l[:] for l in lines], 'code', True, True)
+    assert [l[1] for l in by_code] == ['AAA', 'BBB', 'CCC']
+    assert _sort_export_lines(lines, 'roll', True, True) == lines
+    assert _sort_export_lines(lines, 'total', False, False) == lines   # examiner: no total, keep order
+
+
+def test_merit_list_can_be_shown_published_and_exported_in_roll_order(app, client, seeded):
+    from openpyxl import load_workbook
+    import io as _io
+    from blueprints.admission_exam.models import AdmissionCycle, AdmissionWaitingList, AdmissionWaitingListMember
+
+    cycle_id = seeded['cycle_id']
+    cands = seeded['cands']
+    with app.app_context():
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Viva', list_kind='viva', is_published=True)
+        db.session.add(wl)
+        db.session.flush()
+        # Merit order: roll 103 first, then 101, then 102.
+        for pos, roll in enumerate(('103', '101', '102'), start=1):
+            db.session.add(AdmissionWaitingListMember(waiting_list_id=wl.id, candidate_id=cands[roll], position=pos))
+        db.session.commit()
+        list_id, token = wl.id, AdmissionCycle.query.get(cycle_id).public_token
+
+    def xlsx_rows():
+        data = client.get(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}.xlsx').data
+        ws = load_workbook(_io.BytesIO(data)).active
+        return [(r[0], r[1]) for r in ws.iter_rows(min_row=5, values_only=True)]
+
+    _login(client, 'chair')
+    assert xlsx_rows() == [(1, '103'), (2, '101'), (3, '102')]
+
+    client.post(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}/order', data={'order': 'roll'})
+    assert xlsx_rows() == [(1, '101'), (2, '102'), (3, '103')]   # roll order: SL, no merit rank
+    page = client.get(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}').get_data(as_text=True)
+    assert 'roll order' in page and 'move_up' not in page and '>Merit</th>' not in page
+    assert page.index('SECRET NAME 1') < page.index('SECRET NAME 3')
+    public = client.get(f'/admission-exam/apply/{token}/waiting-list/{list_id}').get_data(as_text=True)
+    assert public.index('SECRET NAME 1') < public.index('SECRET NAME 3')
+    assert 'Merit</th>' not in public
+
+    client.post(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}/order', data={'order': 'merit'})
+    assert xlsx_rows() == [(1, '103'), (2, '101'), (3, '102')]
+
+
+def test_viva_list_pdf_can_add_marks_columns(app, client, seeded, monkeypatch):
+    from blueprints.admission_exam import routes as adm_routes
+    from blueprints.admission_exam.models import AdmissionCandidate, AdmissionWaitingList, AdmissionWaitingListMember
+
+    cycle_id = seeded['cycle_id']
+    with app.app_context():
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Nominated for Viva', list_kind='viva')
+        db.session.add(wl)
+        db.session.flush()
+        db.session.add(AdmissionWaitingListMember(waiting_list_id=wl.id, candidate_id=seeded['cands']['101'], position=1))
+        AdmissionCandidate.query.get(seeded['cands']['101']).written_marks = 37.5
+        db.session.commit()
+        list_id = wl.id
+    monkeypatch.setattr(adm_routes, '_write_pdf', lambda html: html.encode())   # the HTML, not a PDF
+    _login(client, 'chair')
+    plain = client.get(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}.pdf').get_data(as_text=True)
+    assert 'Viva Marks' not in plain and '37.5' not in plain
+    marked = client.get(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}.pdf?marks=1').get_data(as_text=True)
+    assert 'Written Marks' in marked and 'Viva Marks' in marked and '37.5' in marked
+    page = client.get(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}').get_data(as_text=True)
+    assert 'PDF with marks columns' in page
+
+
+def test_list_pdf_has_a_signature_box_for_every_committee_member(app, client, seeded, monkeypatch):
+    from blueprints.admission_exam import routes as adm_routes
+    from blueprints.admission_exam.models import AdmissionWaitingList, AdmissionWaitingListMember
+
+    cycle_id = seeded['cycle_id']
+    with app.app_context():
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Viva', list_kind='viva')
+        db.session.add(wl)
+        db.session.flush()
+        for pos, roll in enumerate(('101', '102', '103'), start=1):
+            db.session.add(AdmissionWaitingListMember(waiting_list_id=wl.id, candidate_id=seeded['cands'][roll], position=pos))
+        db.session.commit()
+        list_id = wl.id
+    monkeypatch.setattr(adm_routes, '_write_pdf', lambda html: html.encode())
+    _login(client, 'chair')
+    html = client.get(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}.pdf').get_data(as_text=True)
+    assert html.count('class="sign-box"') == 4          # chair + 3 members
+    assert html.index('>Chairman<') < html.index('>Member<')
+    assert 'keep-together' in html
+
+
+def test_applicant_sees_list_status_only_after_the_list_is_published(app, client, seeded):
+    from blueprints.admission_exam.models import AdmissionCandidate, AdmissionWaitingList
+
+    cycle_id = seeded['cycle_id']
+    cid = seeded['cands']['101']
+    with app.app_context():
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Nominated for Viva', list_kind='viva')
+        db.session.add(wl)
+        db.session.commit()
+        list_id = wl.id
+    _login(client, 'chair')
+    client.post(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}/members',
+                data={'action': 'add', 'candidate_ids': [str(cid)]})
+    with app.app_context():
+        assert AdmissionCandidate.query.get(cid).application_status == 'viva'   # committee side
+
+    def dashboard():
+        with client.session_transaction() as sess:
+            sess['admission_candidate_id'] = cid
+        resp = client.get('/admission-exam/apply/llmcode/dashboard')
+        assert resp.status_code == 200
+        return resp.get_data(as_text=True)
+
+    html = dashboard()
+    assert 'badge bg-info text-dark">Eligible' in html and 'badge bg-warning text-dark">Nominated for Viva' not in html
+
+    with app.app_context():
+        AdmissionWaitingList.query.get(list_id).is_published = True
+        db.session.commit()
+    assert 'badge bg-warning text-dark">Nominated for Viva' in dashboard()
+
+
+def test_applicant_never_sees_any_marks(app, client, seeded):
+    from blueprints.admission_exam.models import AdmissionCandidate, AdmissionWaitingList, AdmissionWaitingListMember
+
+    cycle_id = seeded['cycle_id']
+    cid = seeded['cands']['101']
+    with app.app_context():
+        c = AdmissionCandidate.query.get(cid)
+        c.written_marks, c.viva_marks, c.total_marks = 37.25, 11.75, 49.0
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Viva', list_kind='viva', is_published=True)
+        db.session.add(wl)
+        db.session.flush()
+        db.session.add(AdmissionWaitingListMember(waiting_list_id=wl.id, candidate_id=cid, position=1))
+        db.session.commit()
+        list_id = wl.id
+    with client.session_transaction() as sess:
+        sess['admission_candidate_id'] = cid
+    pages = [
+        client.get('/admission-exam/apply/llmcode/dashboard'),
+        client.get('/admission-exam/apply/llmcode'),
+        client.get(f'/admission-exam/apply/llmcode/waiting-list/{list_id}'),
+    ]
+    for resp in pages:
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        for mark in ('37.25', '11.75', '49.0'):
+            assert mark not in html
+    for resp in pages:
+        html = resp.get_data(as_text=True)
+        assert 'Merit rank' not in html and '>Merit<' not in html and 'merit order' not in html
+
+
+def test_committee_pdf_shows_merit_only_in_merit_order(app, client, seeded, monkeypatch):
+    from blueprints.admission_exam import routes as adm_routes
+    from blueprints.admission_exam.models import AdmissionWaitingList, AdmissionWaitingListMember
+
+    cycle_id = seeded['cycle_id']
+    with app.app_context():
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Final', list_kind='final', is_published=True)
+        db.session.add(wl)
+        db.session.flush()
+        for pos, roll in enumerate(('103', '101'), start=1):
+            db.session.add(AdmissionWaitingListMember(waiting_list_id=wl.id, candidate_id=seeded['cands'][roll], position=pos))
+        db.session.commit()
+        list_id = wl.id
+    monkeypatch.setattr(adm_routes, '_write_pdf', lambda html: html.encode())
+    _login(client, 'chair')
+    url = f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}.pdf'
+    assert '<th class="sl">Merit</th>' in client.get(url).get_data(as_text=True)
+    assert '<th class="sl">SL</th>' in client.get(f'/admission-exam/apply/llmcode/waiting-list/{list_id}.pdf').get_data(as_text=True)
+    client.post(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}/order', data={'order': 'roll'})
+    assert '<th class="sl">SL</th>' in client.get(url).get_data(as_text=True)
+
+
+def test_rank_by_marks_sets_merit_highest_first(app, client, seeded):
+    from blueprints.admission_exam.models import AdmissionCandidate, AdmissionWaitingList, AdmissionWaitingListMember
+
+    cycle_id = seeded['cycle_id']
+    cands = seeded['cands']
+    with app.app_context():
+        for roll, total in (('101', 40.0), ('102', None), ('103', 55.0)):
+            AdmissionCandidate.query.get(cands[roll]).total_marks = total
+        wl = AdmissionWaitingList(cycle_id=cycle_id, name='Waiting', list_kind='waiting')
+        db.session.add(wl)
+        db.session.flush()
+        for pos, roll in enumerate(('101', '102', '103'), start=1):
+            db.session.add(AdmissionWaitingListMember(waiting_list_id=wl.id, candidate_id=cands[roll], position=pos))
+        db.session.commit()
+        list_id = wl.id
+    _login(client, 'chair')
+    client.post(f'/admission-exam/cycle/{cycle_id}/waiting-list/{list_id}/members', data={'action': 'rank_by_marks'})
+    with app.app_context():
+        wl = AdmissionWaitingList.query.get(list_id)
+        assert [c.roll_no for c in wl.ordered_candidates()] == ['103', '101', '102']   # no marks last

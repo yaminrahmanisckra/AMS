@@ -27,11 +27,16 @@ from role_utils import has_stored_admin, is_admin
 from utils.audit import write_audit
 
 from . import admission_exam_bp
-from .models import AdmissionCandidate, AdmissionCommitteeMember, AdmissionScriptCode, AdmissionWrittenSheet
+from user_models import User
+
+from .models import (
+    AdmissionCandidate, AdmissionCommitteeMember, AdmissionCycle, AdmissionQuestionExaminer,
+    AdmissionScriptCode, AdmissionWrittenSheet,
+)
 from .routes import (
-    _apply_candidate_marks, _result_list_candidates, _rl_safe_text,
+    _apply_candidate_marks, _can_access_cycle, _result_list_candidates, _rl_safe_text,
     _roll_numeric_part, _seat_label_shaped_text, _seat_label_text,
-    _sort_by_roll, _user_is_manager, cycle_access_required,
+    _sort_by_roll, _user_is_committee_eligible, _user_is_manager, cycle_access_required,
 )
 from .script_codes import display_code, new_code, normalize_code
 from .script_cover import DEFAULT_INSTRUCTIONS
@@ -73,6 +78,38 @@ def _can_mark_codes(cycle):
         return True
     member = _membership(cycle)
     return bool(member and member.has_coding_duty('examiner'))
+
+
+def _my_examiner_questions(cycle):
+    """Question ids the current user has accepted to mark (invited examiners)."""
+    if not current_user.is_authenticated:
+        return set()
+    return {
+        row.question_id for row in AdmissionQuestionExaminer.query.filter_by(
+            cycle_id=cycle.id, user_id=current_user.id, status='accepted',
+        ).all()
+    }
+
+
+def _marks_view(json_reply=False):
+    """Decorator for the marks pages: the committee (all questions) or an
+    invited examiner (only the questions they accepted).
+
+    The view gets ``(cycle, committee, mine)``; ``mine`` is empty for the committee.
+    """
+    def decorator(view):
+        @wraps(view)
+        def wrapped(cycle_id, *args, **kwargs):
+            cycle = AdmissionCycle.query.get_or_404(cycle_id)
+            committee = _can_access_cycle(cycle) and _can_mark_codes(cycle)
+            mine = set() if committee else _my_examiner_questions(cycle)
+            if not committee and not mine:
+                if json_reply:
+                    return jsonify({'ok': False, 'message': 'You are not an examiner of this exam.'}), 403
+                abort(403)
+            return view(cycle, committee, mine, *args, **kwargs)
+        return wrapped
+    return decorator
 
 
 def _can_print_covers(cycle):
@@ -159,7 +196,58 @@ def _clean_questions(raw):
             parts.append({'id': str(p.get('id') or '')[:40], 'label': p_label, 'allocated': allocated})
         if parts:
             questions.append({'id': str(q.get('id') or '')[:40], 'label': label, 'parts': parts})
+    _fill_ids(questions)
     return questions
+
+
+def _fill_ids(questions):
+    """Every question and part gets a unique id (examiners are assigned by question id)."""
+    used = set()
+    for n, q in enumerate(questions, start=1):
+        qid = q.get('id') or ''
+        k = n
+        while not qid or qid in used:
+            qid = f'q{k}'
+            k += 1
+        q['id'] = qid
+        used.add(qid)
+        part_ids = set()
+        for m, p in enumerate(q['parts'], start=1):
+            pid = p.get('id') or ''
+            k = m
+            while not pid or pid in part_ids:
+                pid = f'{qid}p{k}'
+                k += 1
+            p['id'] = pid
+            part_ids.add(pid)
+    return questions
+
+
+def _remap_rows(rows, old_questions, new_questions):
+    """Carry stored marks (kept by label) over renamed questions and parts, by id.
+
+    A question with a new id starts empty, even if it reuses an old label.
+    Questions saved before ids existed are matched by label.
+    """
+    old_by_id = {q['id']: q for q in old_questions if q.get('id')}
+    old_without_id = {q['label']: q for q in old_questions if not q.get('id')}
+    for row in rows.values():
+        old = row.get('marks') if isinstance(row.get('marks'), dict) else {}
+        new = {}
+        for q in new_questions:
+            oq = old_by_id.get(q.get('id')) or old_without_id.get(q['label'])
+            src = old.get(oq['label']) if oq else None
+            src = src if isinstance(src, dict) else {}
+            old_parts = {p['id']: p for p in (oq['parts'] if oq else []) if p.get('id')}
+            new[q['label']] = {}
+            for p in q['parts']:
+                op = old_parts.get(p.get('id'))
+                if op is None and oq is not None and not oq.get('id'):
+                    op = p   # legacy: same part label
+                value = src.get(op['label']) if op else None
+                new[q['label']][p['label']] = '' if value is None else str(value)
+        row['marks'] = new
+    return rows
 
 
 def _clean_marks(raw, questions):
@@ -187,8 +275,11 @@ def _row_total(marks):
     return round(sum(values), 2)
 
 
-def _mark_violations(questions, rows):
-    """Marks above the allocation, negative, not a number, or with no allocation set."""
+def _mark_violations(questions, rows, only=None):
+    """Marks above the allocation, negative, not a number, or with no allocation set.
+
+    ``only``: a set of (code, question label, part label) to check; None = every mark.
+    """
     allocated = {
         (q['label'], p['label']): p['allocated'] for q in questions for p in q['parts']
     }
@@ -197,6 +288,8 @@ def _mark_violations(questions, rows):
         for q_label, part_marks in (rows[code].get('marks') or {}).items():
             for p_label, raw in (part_marks or {}).items():
                 if raw is None or str(raw).strip() == '':
+                    continue
+                if only is not None and (code, q_label, p_label) not in only:
                     continue
                 value = _to_float(raw)
                 suffix = f' ({p_label})' if p_label != 'Marks' else ''
@@ -598,11 +691,14 @@ def coding_unlink(cycle):
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/coding/marks')
 @login_required
-@cycle_access_required
-@_require(_can_mark_codes)
-def coding_marks(cycle):
+@_marks_view()
+def coding_marks(cycle, committee, mine):
     _sheet, questions, rows = _load_sheet(cycle)
-    is_chair = _is_chairman(cycle)
+    _fill_ids(questions)
+    if not committee:
+        # An invited examiner sees only the questions given to them: no other marks, no totals.
+        questions = [q for q in questions if q['id'] in mine]
+    is_chair = committee and _is_chairman(cycle)
     revealed = bool(cycle.rolls_revealed_at)
     people = {}
     if revealed and is_chair:
@@ -611,11 +707,12 @@ def coding_marks(cycle):
             AdmissionScriptCode.candidate_id.isnot(None),
         ).all():
             people[r.code] = {'roll': r.candidate.roll_no or '', 'name': r.candidate.full_name or ''}
+    labels = {q['label'] for q in questions}
     table_rows = [
         {
             'code': code,
             'display': display_code(code),
-            'marks': (rows.get(code) or {}).get('marks') or {},
+            'marks': {k: v for k, v in ((rows.get(code) or {}).get('marks') or {}).items() if k in labels},
             **people.get(code, {}),
         }
         for code in _visible_codes(cycle, rows)
@@ -623,62 +720,241 @@ def coding_marks(cycle):
     return render_template(
         'admission_exam/coding_marks.html',
         cycle=cycle, questions=questions, table_rows=table_rows,
-        is_chair=is_chair, revealed=revealed, show_people=revealed and is_chair,
+        is_chair=is_chair, committee=committee, revealed=revealed, show_people=revealed and is_chair,
         counts=_code_counts(cycle, rows) if is_chair else None,
+        examiners=_examiner_map(cycle) if committee else {},
+        examiner_choices=_examiner_choices() if committee and not revealed else [],
         display_code=display_code,
     )
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/coding/marks/auto-save', methods=['POST'])
 @login_required
-@cycle_access_required
-@_require(_can_mark_codes, json_reply=True)
-def coding_marks_autosave(cycle):
-    """Save the question layout and the changed rows (merged by code)."""
+@_marks_view(json_reply=True)
+def coding_marks_autosave(cycle, committee, mine):
+    """Save the question layout (committee only) and the changed marks, cell by cell.
+
+    ``cells`` = [{code, q: question id, p: part id, v: mark}]. Only the cells sent
+    are written, so examiners of different questions never overwrite each other.
+    """
     if cycle.rolls_revealed_at:
         return jsonify({'ok': False, 'message': 'Rolls are revealed; marks are locked.'}), 423
     data = request.get_json(silent=True) or {}
     # Row lock: two examiners saving at once are merged one after the other, never lost.
     sheet, old_questions, rows = _load_sheet(cycle, lock=True)
-    questions = _clean_questions(data.get('questions')) or old_questions
+    questions = None
+    if committee and data.get('questions') is not None:
+        questions = _clean_questions(data.get('questions')) or None
+    layout_changed = questions is not None
+    if questions is None:   # examiners never change the layout
+        questions = _fill_ids(json.loads(json.dumps(old_questions)))
+    rows = _remap_rows(rows, old_questions, questions)
+
+    by_id = {q['id']: q for q in questions}
     valid_codes = {r.code for r in AdmissionScriptCode.query.filter_by(cycle_id=cycle.id).all()}
-    unknown = []
-    for row in data.get('rows') or []:
-        code = normalize_code((row or {}).get('code'))
+    unknown, refused, touched = [], 0, set()
+    cells = list(data.get('cells') or [])
+    if committee:
+        # Whole rows keyed by label (pages opened before the cell-by-cell save).
+        by_label = {q['label']: q for q in questions}
+        for row in data.get('rows') or []:
+            row = row if isinstance(row, dict) else {}
+            marks = row.get('marks') if isinstance(row.get('marks'), dict) else {}
+            if not marks:
+                cells.append({'code': row.get('code'), 'q': '', 'p': '', 'v': '', 'row_only': True})
+            for q_label, part_marks in marks.items():
+                q = by_label.get(q_label)
+                if not q or not isinstance(part_marks, dict):
+                    continue
+                for part in q['parts']:
+                    if part['label'] in part_marks:
+                        cells.append({'code': row.get('code'), 'q': q['id'], 'p': part['id'], 'v': part_marks[part['label']]})
+    for cell in cells:
+        cell = cell if isinstance(cell, dict) else {}
+        code = normalize_code(cell.get('code'))
         if not code or code not in valid_codes:
-            unknown.append(str((row or {}).get('code') or '')[:20])
+            unknown.append(str(cell.get('code') or '')[:20])
             continue
-        rows[code] = {'marks': row.get('marks') if isinstance(row.get('marks'), dict) else {}}
+        if cell.get('row_only'):
+            rows.setdefault(code, {'marks': {}})
+            continue
+        q = by_id.get(str(cell.get('q') or ''))
+        part = next((p for p in (q['parts'] if q else []) if p['id'] == str(cell.get('p') or '')), None)
+        if q is None or part is None or (not committee and q['id'] not in mine):
+            refused += 1
+            continue
+        value = cell.get('v')
+        value = '' if value is None else str(value).strip()[:10]
+        row = rows.setdefault(code, {'marks': {}})
+        row.setdefault('marks', {}).setdefault(q['label'], {})[part['label']] = value
+        touched.add((code, q['label'], part['label']))
+    for code in {c for c, _q, _p in touched}:
+        rows.setdefault(code, {'marks': {}})
     # Re-shape every row to the current questions and recompute totals here.
     for code, row in rows.items():
         row['marks'] = _clean_marks(row.get('marks'), questions)
         row['total'] = _row_total(row['marks'])
-    problems = _mark_violations(questions, rows)
+    problems = _mark_violations(questions, rows, None if committee else touched)
     if problems:
         return jsonify({'ok': False, 'message': 'Allocated marks problems:\n' + '\n'.join(problems[:20])}), 400
     _save_sheet(cycle, sheet, questions, rows)
+    if layout_changed:
+        # A removed question takes its examiner invitation with it.
+        AdmissionQuestionExaminer.query.filter(
+            AdmissionQuestionExaminer.cycle_id == cycle.id,
+            AdmissionQuestionExaminer.status.in_(AdmissionQuestionExaminer.ACTIVE),
+            AdmissionQuestionExaminer.question_id.notin_(list(by_id)),
+        ).update({'status': 'cancelled'}, synchronize_session=False)
     try:
         db.session.commit()
     except IntegrityError:
         # First save of a new sheet raced another first save; the next edit retries.
         db.session.rollback()
         return jsonify({'ok': False, 'message': 'Another examiner saved at the same moment. Your changes will be sent again.'}), 409
-    reply = {'ok': True, 'message': 'Saved', 'totals': {code: rows[code]['total'] for code in rows}}
+    reply = {'ok': True, 'message': 'Saved'}
+    if committee:
+        reply['totals'] = {code: rows[code]['total'] for code in rows}
     if unknown:
         reply['unknown'] = unknown
+    if refused:
+        reply['refused'] = refused
+        reply['message'] = f'Saved; {refused} mark(s) were not yours to enter and were skipped.'
     return jsonify(reply)
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/coding/check-code')
 @login_required
-@cycle_access_required
-@_require(_can_mark_codes, json_reply=True)
-def coding_check_code(cycle):
+@_marks_view(json_reply=True)
+def coding_check_code(cycle, committee, mine):
     """Is this a code of this exam? Used to add a row for a scanned script."""
     code = normalize_code(request.args.get('code'))
     if not code or not AdmissionScriptCode.query.filter_by(cycle_id=cycle.id, code=code).first():
         return jsonify({'ok': False, 'message': 'Not a code of this exam.'}), 404
     return jsonify({'ok': True, 'code': code, 'display': display_code(code)})
+
+
+# --- Examiners per question -----------------------------------------------
+
+def _examiner_choices():
+    """Teachers who can be invited to mark a question (accounts linked to a teacher)."""
+    users = User.query.filter(User.teacher_id.isnot(None)).order_by(User.full_name).all()
+    return [{'id': u.id, 'name': u.full_name} for u in users if _user_is_committee_eligible(u)]
+
+
+def _examiner_map(cycle):
+    """{question id: {invite, user, name, status}}: the latest invitation per question."""
+    out = {}
+    for row in AdmissionQuestionExaminer.query.filter(
+        AdmissionQuestionExaminer.cycle_id == cycle.id,
+        AdmissionQuestionExaminer.status != 'cancelled',
+    ).order_by(AdmissionQuestionExaminer.id).all():
+        out[row.question_id] = {
+            'invite': row.id, 'user': row.user_id,
+            'name': row.user.full_name if row.user else '', 'status': row.status,
+        }
+    return out
+
+
+@admission_exam_bp.route('/cycle/<int:cycle_id>/coding/examiner', methods=['POST'])
+@login_required
+@_marks_view(json_reply=True)
+def coding_set_examiner(cycle, committee, mine):
+    """Invite a teacher to mark one question, or take the question back (user 0)."""
+    if not committee:
+        return jsonify({'ok': False, 'message': 'Only the committee assigns examiners.'}), 403
+    if cycle.rolls_revealed_at:
+        return jsonify({'ok': False, 'message': 'Rolls are revealed; marking is closed.'}), 423
+    data = request.get_json(silent=True) or {}
+    question_id = str(data.get('question_id') or '')[:40]
+    _sheet, questions, _rows = _load_sheet(cycle)
+    _fill_ids(questions)
+    question = next((q for q in questions if q['id'] == question_id), None)
+    if question is None:
+        return jsonify({'ok': False, 'message': 'Save the question first, then choose its examiner.'}), 404
+    try:
+        user_id = int(data.get('user_id') or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+    user = None
+    if user_id:
+        user = User.query.get(user_id)
+        if not user or not user.teacher_id or not _user_is_committee_eligible(user):
+            return jsonify({'ok': False, 'message': 'Choose a teacher from the list.'}), 400
+    active = AdmissionQuestionExaminer.query.filter(
+        AdmissionQuestionExaminer.cycle_id == cycle.id,
+        AdmissionQuestionExaminer.question_id == question_id,
+        AdmissionQuestionExaminer.status != 'cancelled',
+    ).all()
+    if user and any(r.user_id == user.id and r.status in AdmissionQuestionExaminer.ACTIVE for r in active):
+        return jsonify({'ok': True, 'examiner': _examiner_map(cycle).get(question_id)})
+    for row in active:
+        row.status = 'cancelled'
+    if user:
+        db.session.add(AdmissionQuestionExaminer(
+            cycle_id=cycle.id, question_id=question_id, user_id=user.id,
+            invited_by=current_user.id, status='invited',
+        ))
+    db.session.commit()
+    write_audit(
+        'admission_coding_examiner_set' if user else 'admission_coding_examiner_removed',
+        'admission_cycle', cycle.id,
+        extra={'question': question['label'], 'user_id': user.id if user else None},
+    )
+    return jsonify({'ok': True, 'examiner': _examiner_map(cycle).get(question_id)})
+
+
+@admission_exam_bp.route('/examiner-invite/<int:invite_id>/<action>', methods=['POST'])
+@login_required
+def coding_examiner_respond(invite_id, action):
+    """The invited teacher accepts or declines marking a question."""
+    invite = AdmissionQuestionExaminer.query.get_or_404(invite_id)
+    if invite.user_id != current_user.id:
+        abort(403)
+    back = redirect(url_for('class_management.my_invitations'))
+    if action not in ('accept', 'decline'):
+        abort(404)
+    if invite.status == 'cancelled':
+        flash('This invitation was withdrawn by the committee.', 'warning')
+        return back
+    invite.status = 'accepted' if action == 'accept' else 'declined'
+    invite.responded_at = datetime.utcnow()
+    db.session.commit()
+    write_audit(f'admission_coding_examiner_{invite.status}', 'admission_cycle', invite.cycle_id,
+                extra={'question_id': invite.question_id})
+    if invite.status == 'accepted':
+        flash('Invitation accepted. Enter the marks of your question against each code.', 'success')
+        return redirect(url_for('admission_exam.coding_marks', cycle_id=invite.cycle_id))
+    flash('Invitation declined.', 'info')
+    return back
+
+
+def examiner_invites_for_user(user):
+    """Marking invitations of ``user`` for the Invitations page (not cancelled ones)."""
+    rows = AdmissionQuestionExaminer.query.filter(
+        AdmissionQuestionExaminer.user_id == user.id,
+        AdmissionQuestionExaminer.status != 'cancelled',
+    ).order_by(AdmissionQuestionExaminer.created_at.desc()).all()
+    labels = {}
+    out = []
+    for row in rows:
+        if row.cycle_id not in labels:
+            _sheet, questions, _rows = _load_sheet(row.cycle)
+            labels[row.cycle_id] = {q.get('id'): q['label'] for q in _fill_ids(questions)}
+        out.append({
+            'id': row.id,
+            'cycle': row.cycle.name if row.cycle else '',
+            'question': labels[row.cycle_id].get(row.question_id, 'Question removed'),
+            'status': row.status,
+            'inviter': row.inviter.full_name if row.inviter else '',
+            'created_at': row.created_at,
+            'locked': bool(row.cycle and row.cycle.rolls_revealed_at),
+            'open_url': url_for('admission_exam.coding_marks', cycle_id=row.cycle_id),
+        })
+    return out
+
+
+def pending_examiner_invites_count(user):
+    return AdmissionQuestionExaminer.query.filter_by(user_id=user.id, status='invited').count()
 
 
 # --- Reveal ---------------------------------------------------------------
@@ -724,45 +1000,109 @@ def coding_hide(cycle):
     return redirect(url_for('admission_exam.coding_marks', cycle_id=cycle.id))
 
 
-def _revealed_export_rows(cycle):
-    """(header, rows) in roll order for the exports; rows are lists of cells."""
+def _export_scope(cycle, committee, mine):
+    """(questions, rows, with_roll, with_name, with_total) for this user's marks exports.
+
+    After the reveal the committee gets the roll, and the chairman also the name.
+    An invited examiner gets only their own questions, no roll and no total.
+    """
     _sheet, questions, rows = _load_sheet(cycle)
-    links = {
-        r.code: r.candidate for r in AdmissionScriptCode.query.filter(
-            AdmissionScriptCode.cycle_id == cycle.id,
-            AdmissionScriptCode.candidate_id.isnot(None),
-        ).all()
-    }
-    header = ['SL', 'Code', 'Roll', 'Name']
-    header += [q['label'] + (f" ({p['label']})" if p['label'] != 'Marks' else '')
-               for q in questions for p in q['parts']]
-    header.append('Total')
-    code_of = {cand.id: code for code, cand in links.items()}
-    out = []
-    for i, cand in enumerate(_sort_by_roll(cycle, list(links.values())), start=1):
-        code = code_of[cand.id]
+    _fill_ids(questions)
+    if not committee:
+        questions = [q for q in questions if q['id'] in mine]
+    revealed = bool(cycle.rolls_revealed_at)
+    with_roll = revealed and committee
+    with_name = with_roll and _is_chairman(cycle)
+    return questions, rows, with_roll, with_name, committee
+
+
+def _export_rows(cycle, committee, mine, sort=None):
+    """(lead, header, rows, with_roll, questions, with_total).
+
+    Default order: roll after the reveal, else code. ``sort`` follows the page's
+    Sort box: 'code', 'roll' (only with rolls) or 'total' (high first, only with totals).
+    """
+    questions, rows, with_roll, with_name, with_total = _export_scope(cycle, committee, mine)
+    lead = ['SL', 'Code'] + (['Roll'] if with_roll else []) + (['Name'] if with_name else [])
+    header = lead + [q['label'] + (f" ({p['label']})" if p['label'] != 'Marks' else '')
+                     for q in questions for p in q['parts']]
+    if with_total:
+        header.append('Total')
+
+    def marks_of(code):
         row = rows.get(code) or {}
         marks = row.get('marks') or {}
-        line = [i, display_code(code), cand.roll_no or '', cand.full_name or '']
-        line += [_to_float((marks.get(q['label']) or {}).get(p['label'])) for q in questions for p in q['parts']]
-        line.append(row.get('total'))
-        out.append(line)
-    return header, out
+        cells = [_to_float((marks.get(q['label']) or {}).get(p['label'])) for q in questions for p in q['parts']]
+        return cells + ([row.get('total')] if with_total else [])
+
+    out = []
+    if with_roll:
+        links = {
+            r.code: r.candidate for r in AdmissionScriptCode.query.filter(
+                AdmissionScriptCode.cycle_id == cycle.id,
+                AdmissionScriptCode.candidate_id.isnot(None),
+            ).all()
+        }
+        code_of = {cand.id: code for code, cand in links.items()}
+        for i, cand in enumerate(_sort_by_roll(cycle, list(links.values())), start=1):
+            code = code_of[cand.id]
+            line = [i, display_code(code), cand.roll_no or '']
+            if with_name:
+                line.append(cand.full_name or '')
+            out.append(line + marks_of(code))
+    else:
+        for i, code in enumerate(_visible_codes(cycle, rows), start=1):
+            out.append([i, display_code(code)] + marks_of(code))
+    out = _sort_export_lines(out, sort, with_roll, with_total)
+    return lead, header, out, with_roll, questions, with_total
+
+
+def _sort_export_lines(lines, sort, with_roll, with_total):
+    """Reorder export lines as the page's Sort box does, then renumber SL."""
+    if sort == 'total' and with_total:
+        def key(line):
+            total = _to_float(line[-1])
+            return (total is None, -(total or 0), str(line[1]))
+        lines = sorted(lines, key=key)
+    elif sort == 'code' and with_roll:
+        lines = sorted(lines, key=lambda line: str(line[1]))
+    else:
+        return lines   # 'roll' or nothing: already in the default order
+    return [[i] + line[1:] for i, line in enumerate(lines, start=1)]
+
+
+def _signer_of(user, role):
+    """{name, designation, role} for a signature box; designation from the teacher profile."""
+    designation = ''
+    if user is not None and getattr(user, 'teacher_id', None):
+        from blueprints.class_management.models import Teacher
+        teacher = Teacher.query.get(user.teacher_id)
+        designation = (teacher.designation or '') if teacher else ''
+    return {
+        'name': _rl_safe_text(getattr(user, 'full_name', '') or '', fallback=''),
+        'designation': _rl_safe_text(designation, fallback=''),
+        'role': role,
+    }
+
+
+def _committee_signers(cycle):
+    """Every committee member of the cycle: chairman first, then members, then officers."""
+    order = {'chairman': 0, 'member': 1, 'officer': 2}
+    members = sorted(cycle.committee_members.all(), key=lambda m: (order.get(m.position, 3), m.id))
+    signers = [_signer_of(m.user, (m.position or 'member').title()) for m in members if m.user]
+    return signers or [{'role': 'Chairman'}, {'role': 'Member'}, {'role': 'Member'}]
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/coding/marks.xlsx')
 @login_required
-@cycle_access_required
-@_require(_is_chairman)
-def coding_marks_xlsx(cycle):
-    """Code, roll, name, marks per part and total (after reveal only)."""
+@_marks_view()
+def coding_marks_xlsx(cycle, committee, mine):
+    """Marks per part (and total for the committee). Roll and name only for the chairman after reveal."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
-    if not cycle.rolls_revealed_at:
-        flash('Reveal the rolls first.', 'warning')
-        return redirect(url_for('admission_exam.coding_marks', cycle_id=cycle.id))
-    header, lines = _revealed_export_rows(cycle)
+    lead, header, lines, with_people, _questions, _total = _export_rows(
+        cycle, committee, mine, sort=request.args.get('sort'))
     wb = Workbook()
     ws = wb.active
     ws.title = 'Written marks'
@@ -771,64 +1111,62 @@ def coding_marks_xlsx(cycle):
         cell.font = Font(bold=True)
     for line in lines:
         ws.append(line)
+    ws.column_dimensions['B'].width = 12
+    if 'Name' in lead:
+        ws.column_dimensions['D'].width = 28
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
+    write_audit('admission_coding_marks_export', 'admission_cycle', cycle.id,
+                extra={'format': 'xlsx', 'with_rolls': with_people})
+    name = 'written_decoding' if with_people else 'written_marks_by_code'
     return send_file(
         buf, as_attachment=True,
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        download_name=f'written_marks_{cycle.id}.xlsx',
+        download_name=f'{name}_{cycle.id}.xlsx',
     )
 
 
 @admission_exam_bp.route('/cycle/<int:cycle_id>/coding/marks.pdf')
 @login_required
-@cycle_access_required
-@_require(_is_chairman)
-def coding_marks_pdf(cycle):
-    """Signed decoding sheet: code, roll, name, marks and total in roll order."""
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4, landscape
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.lib.units import mm
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+@_marks_view()
+def coding_marks_pdf(cycle, committee, mine):
+    """Written marks sheet: by code before the reveal, in roll order (with rolls) after it."""
+    from utils.tenant import current_tenant
+    from .marks_pdf import render_marks_pdf
 
-    if not cycle.rolls_revealed_at:
-        flash('Reveal the rolls first.', 'warning')
-        return redirect(url_for('admission_exam.coding_marks', cycle_id=cycle.id))
-    header, lines = _revealed_export_rows(cycle)
-
-    def cell(value):
-        if value is None:
-            return ''
-        if isinstance(value, float):
-            return f'{value:g}'
-        return _rl_safe_text(str(value), fallback='')
-
-    styles = getSampleStyleSheet()
-    data = [header] + [[cell(v) for v in line] for line in lines]
-    table = Table(data, repeatRows=1)
-    table.setStyle(TableStyle([
-        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, -1), 8.5),
-        ('GRID', (0, 0), (-1, -1), 0.4, colors.grey),
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#eeeeee')),
-        ('ALIGN', (4, 1), (-1, -1), 'CENTER'),
-    ]))
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=12 * mm, rightMargin=12 * mm,
-                            topMargin=12 * mm, bottomMargin=12 * mm)
-    from markupsafe import escape
-
-    title = escape(_rl_safe_text(cycle.name, fallback='Admission'))
-    sign = Table([['Chairman', 'Member', 'Member']], colWidths=[80 * mm] * 3)
-    sign.setStyle(TableStyle([('LINEABOVE', (0, 0), (-1, 0), 0.6, colors.black),
-                              ('ALIGN', (0, 0), (-1, -1), 'CENTER')]))
-    doc.build([
-        Paragraph(f'{title} - Written examination decoding sheet', styles['Title']),
-        table, Spacer(1, 25 * mm), sign,
-    ])
+    lead, _header, lines, with_roll, questions, with_total = _export_rows(
+        cycle, committee, mine, sort=request.args.get('sort'))
+    tenant = current_tenant()
+    title = (request.args.get('title') or '').strip()[:150] or cycle.name
+    letterhead = [
+        _rl_safe_text(getattr(tenant, 'name', '') or '', fallback=''),
+        _rl_safe_text(getattr(tenant, 'university_name', '') or 'Khulna University', fallback=''),
+        _rl_safe_text(title, fallback=''),
+        'Written Marks',
+    ]
+    if committee:
+        signers = _committee_signers(cycle)
+    else:
+        signers = [_signer_of(current_user, 'Examiner')]
+    notes = [f'Scripts: {len(lines)}']
+    if with_total:
+        # The committee's sheet shows only the total; an examiner's still shows their own question.
+        lines = [line[:len(lead)] + [line[-1]] for line in lines]
+        questions = []
+    rl_lines = [[_rl_safe_text(v, fallback='') if isinstance(v, str) else v for v in line] for line in lines]
+    pdf_bytes = render_marks_pdf(
+        letterhead=letterhead, subtitle=None, notes=notes, lead=lead,
+        questions=[{'label': _rl_safe_text(q['label'], fallback=''),
+                    'parts': [{'label': _rl_safe_text(p['label'], fallback=''), 'allocated': p.get('allocated')}
+                              for p in q['parts']]} for q in questions],
+        lines=rl_lines, with_total=with_total, signers=signers,
+        logo=_cover_logo_png(), footer=_rl_safe_text(title, fallback=''),
+    )
+    write_audit('admission_coding_marks_export', 'admission_cycle', cycle.id,
+                extra={'format': 'pdf', 'with_rolls': with_roll})
+    name = 'written_decoding' if with_roll else 'written_marks_by_code'
     return send_file(
-        io.BytesIO(buf.getvalue()), mimetype='application/pdf', as_attachment=True,
-        download_name=f'written_decoding_{cycle.id}.pdf',
+        io.BytesIO(pdf_bytes), mimetype='application/pdf', as_attachment=True,
+        download_name=f'{name}_{cycle.id}.pdf',
     )

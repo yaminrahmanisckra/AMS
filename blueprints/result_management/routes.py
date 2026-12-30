@@ -185,19 +185,72 @@ def _sessions_match(session_a, session_b):
 _RESULT_REGISTRATION_STATUSES = ('finalized', 'pending', 'archived')
 
 
-def _registration_matches_result_session(reg, session):
-    if not _sessions_match(reg.academic_session, session.name):
-        return False
-    # year/term is the student's running semester, source_year/source_term the
-    # course's own semester. A retake may differ, so either pair counts.
-    return any(
-        (not session.year or _years_match(year, session.year))
+def _semester_order(year, term):
+    """Sortable (year, term), equal for labels such as LLM and Fifth. None if unknown."""
+    years = ('first', 'second', 'third', 'fourth', 'llm')
+    terms = ('first', 'second')
+    year, term = _canonical_year_label(year), _normalize_term_label(term)
+    if year not in years or term not in terms:
+        return None
+    return years.index(year), terms.index(term)
+
+
+def _home_semesters(window_id):
+    """Map registration id to the (academic session, year, term) whose result holds it.
+
+    That is the student's running semester. A retake may instead be registered under the
+    semester of the course itself; it then belongs to the later semester where the student
+    has regular courses in the same academic session.
+    """
+    reg = StudentCourseRegistration
+    rows = db.session.query(
+        reg.id, reg.student_id, reg.academic_session, reg.year, reg.term,
+        reg.source_year, reg.source_term, reg.remark,
+    ).filter(
+        window_rows_clause(reg, window_id),
+        reg.status.in_((*_RESULT_REGISTRATION_STATUSES, 'draft')),
+    ).all()
+    regular = {}
+    for row in rows:
+        order = _semester_order(row.year, row.term)
+        if order and not _is_retake_remark(row.remark):
+            key = (row.student_id, _normalize_session_name(row.academic_session))
+            regular.setdefault(key, {}).setdefault(order, (row.year, row.term))
+    active = None
+    homes = {}
+    for row in rows:
+        homes[row.id] = (row.academic_session, row.year, row.term)
+        if not _is_retake_remark(row.remark):
+            continue
+        order = _semester_order(row.year, row.term)
+        source = _semester_order(row.source_year or row.year, row.source_term or row.term)
+        if not order or source != order:
+            continue    # the running semester was given explicitly
+        semesters = regular.get((row.student_id, _normalize_session_name(row.academic_session)), {})
+        later = [key for key in semesters if key > order]
+        if order in semesters or not later:
+            continue
+        if active is None:
+            active = {
+                (_normalize_session_name(name), _semester_order(year, term))
+                for name, year, term in _active_semester_keys(window_id)
+            }
+        session_key = _normalize_session_name(row.academic_session)
+        best = max(later, key=lambda key: ((session_key, key) in active, key[1] == order[1], key))
+        homes[row.id] = (row.academic_session, *semesters[best])
+    return homes
+
+
+def _home_registration_ids(session, homes=None):
+    """Ids of the registrations that belong to this result session, retakes included."""
+    if homes is None:
+        homes = _home_semesters(session.window_id or get_effective_window_id(admin_override=False))
+    return {
+        reg_id for reg_id, (name, year, term) in homes.items()
+        if _sessions_match(name, session.name)
+        and (not session.year or _years_match(year, session.year))
         and (not session.term or _terms_match(term, session.term))
-        for year, term in (
-            (reg.year, reg.term),
-            (reg.source_year or reg.year, reg.source_term or reg.term),
-        )
-    )
+    }
 
 
 def _registered_student_profile_ids_for_result_session(session):
@@ -210,8 +263,9 @@ def _registered_student_profile_ids_for_result_session(session):
     ]
     _append_registration_window_filter(filters, session=session)
     profile_ids = set()
+    home_ids = _home_registration_ids(session)
     for reg in StudentCourseRegistration.query.filter(*filters).all():
-        if reg.student_id and _registration_matches_result_session(reg, session):
+        if reg.student_id and reg.id in home_ids:
             profile_ids.add(reg.student_id)
     return profile_ids
 
@@ -291,6 +345,7 @@ def _prepare_result_students(session):
     try:
         _repair_prefixless_students(session)
         _ensure_rstudents_from_course_registrations(session)
+        _carry_over_retake_marks(session)
     except Exception as exc:
         db.session.rollback()
         current_app.logger.error(f'Could not prepare students for result session: {exc}', exc_info=True)
@@ -715,24 +770,163 @@ def _prefixless_duplicate_ids(session):
     }
     return [rs.id for rs in suspects if rs.student_id not in registered]
 
+def _visiting_rstudent_ids(session):
+    """RStudent.id values of students whose running semester is another one.
+
+    They were added because they retake a course of this semester. Their result belongs
+    to the semester they are running in, so they are left out here. Students without any
+    registration in this academic session are never included.
+    """
+    if not session.year or not session.term:
+        return []
+    rstudents = RStudent.query.filter_by(session_id=session.id).all()
+    if not rstudents:
+        return []
+    profile_ids = {
+        profile.student_id: profile.id for profile in StudentProfile.query.filter(
+            StudentProfile.student_id.in_([rs.student_id for rs in rstudents])
+        ).all()
+    }
+    if _canonical_year_label(session.year) == 'llm':
+        for rs in rstudents:
+            if _normalize_student_public_id(rs.student_id).isdigit():
+                profile = _find_prefixed_student_profile(rs.student_id)
+                if profile:
+                    profile_ids[rs.student_id] = profile.id
+    if not profile_ids:
+        return []
+    filters = [
+        StudentCourseRegistration.student_id.in_(list(profile_ids.values())),
+        StudentCourseRegistration.status.in_(_RESULT_REGISTRATION_STATUSES),
+    ]
+    _append_registration_window_filter(filters, session=session)
+    here, elsewhere = set(), set()
+    home_ids = _home_registration_ids(session)
+    for reg in StudentCourseRegistration.query.filter(*filters).all():
+        if not _sessions_match(reg.academic_session, session.name):
+            continue
+        if reg.id in home_ids:
+            here.add(reg.student_id)
+        else:
+            elsewhere.add(reg.student_id)
+    return [rs.id for rs in rstudents if profile_ids.get(rs.student_id) in elsewhere - here]
+
+def _hidden_rstudent_ids(session):
+    """RStudent.id values that must not appear in the results of this session."""
+    return list({*_prefixless_duplicate_ids(session), *_visiting_rstudent_ids(session)})
+
+def _course_code_key(code):
+    return ''.join(str(code or '').upper().split())
+
+def _is_away_registration(reg):
+    """True when the registered course comes from another semester than the running one."""
+    return _is_retake_remark(reg.remark) or not (
+        _years_match(reg.source_year or reg.year, reg.year)
+        and _terms_match(reg.source_term or reg.term, reg.term)
+    )
+
+_RESULT_MARK_FIELDS = (
+    'attendance', 'continuous_assessment', 'part_a', 'part_b', 'sessional_report', 'sessional_viva',
+    'supervisor_assessment', 'proposal_presentation', 'project_report', 'defense',
+    'thesis_evaluation', 'presentation', 'viva',
+)
+
+def _carry_over_retake_marks(session):
+    """Copy retake marks once saved under the course's own semester into this result.
+
+    Only an empty mark is filled, and the old row is kept.
+    """
+    filters = [StudentCourseRegistration.status.in_(_RESULT_REGISTRATION_STATUSES)]
+    _append_registration_window_filter(filters, session=session)
+    regs = [
+        reg for reg in StudentCourseRegistration.query.filter(
+            *filters, _home_registration_clause(session)
+        ).all()
+        if _is_away_registration(reg)
+    ]
+    if not regs:
+        return 0
+    subjects = {_course_code_key(sub.code): sub for sub in RSubject.query.filter_by(session_id=session.id).all()}
+    rstudents = {rs.student_id: rs for rs in RStudent.query.filter_by(session_id=session.id).all()}
+    window_id = session.window_id or get_effective_window_id(admin_override=False)
+    others = [
+        rs for rs in RSession.query.filter(window_rows_clause(RSession, window_id), RSession.id != session.id).all()
+        if _sessions_match(rs.name, session.name)
+        and (_canonical_year_label(rs.year) == 'llm') == (_canonical_year_label(session.year) == 'llm')
+    ]
+    visiting = {rs_id for other in others for rs_id in _visiting_rstudent_ids(other)}
+    if not visiting:
+        return 0
+    old_marks = {}
+    for mark, public_id, code in db.session.query(RMark, RStudent.student_id, RSubject.code).join(
+        RStudent, RStudent.id == RMark.student_id
+    ).join(RSubject, RSubject.id == RMark.subject_id).filter(RStudent.id.in_(visiting)).order_by(RMark.id).all():
+        if any(getattr(mark, field) is not None for field in _RESULT_MARK_FIELDS):
+            old_marks[(_exam_student_key(public_id), _course_code_key(code))] = mark
+
+    copied = 0
+    for reg in regs:
+        rstudent = rstudents.get(reg.student.student_id) if reg.student else None
+        subject = subjects.get(_course_code_key(reg.course_code))
+        if not rstudent or not subject:
+            continue
+        old = old_marks.get((_exam_student_key(rstudent.student_id), _course_code_key(subject.code)))
+        if not old:
+            continue
+        mark = RMark.query.filter_by(student_id=rstudent.id, subject_id=subject.id).first()
+        if mark and any(getattr(mark, field) is not None for field in _RESULT_MARK_FIELDS):
+            continue
+        if not mark:
+            mark = RMark(student_id=rstudent.id, subject_id=subject.id)
+            db.session.add(mark)
+        for field in (*_RESULT_MARK_FIELDS, 'total_marks', 'grade_point', 'grade_letter',
+                      'is_retake', 'attendance_manual'):
+            setattr(mark, field, getattr(old, field))
+        copied += 1
+    if copied:
+        db.session.commit()
+    return copied
+
+def _registration_for_exam_row(profile, exam_entry):
+    """The registration under which a student sat this exam, or None.
+
+    A retake student may sit with the class of the relevant (new) course code.
+    """
+    if not profile:
+        return None
+    code = _course_code_key(exam_entry.course_code)
+    filters = [
+        StudentCourseRegistration.student_id == profile.id,
+        StudentCourseRegistration.status.in_(_RESULT_REGISTRATION_STATUSES),
+    ]
+    _append_registration_window_filter(filters, window_id=exam_entry.window_id)
+    regs = [
+        reg for reg in StudentCourseRegistration.query.filter(*filters).all()
+        if _sessions_match(reg.academic_session, exam_entry.academic_session)
+        and (
+            _course_code_key(reg.course_code) == code
+            or (_is_retake_remark(reg.remark) and _course_code_key(reg.relevant_course_code) == code)
+        )
+    ]
+    return max(regs, default=None, key=lambda reg: (
+        _course_code_key(reg.course_code) == code,
+        _years_match(reg.year, exam_entry.year) and _terms_match(reg.term, exam_entry.term),
+        reg.id,
+    ))
+
+def _exam_row_target(profile, exam_entry):
+    """(session name, year, term, course code) of the result that gets this student's marks."""
+    reg = _registration_for_exam_row(profile, exam_entry)
+    if reg:
+        window_id = exam_entry.window_id or get_effective_window_id(admin_override=False)
+        home = _home_semesters(window_id).get(reg.id, (reg.academic_session, reg.year, reg.term))
+        return (*home, reg.course_code.strip())
+    return exam_entry.academic_session, exam_entry.year, exam_entry.term, exam_entry.course_code
+
 def _find_rsession_for_exam_entry(exam_entry):
     """Find the result session of an exam entry; year labels such as LLM and Fifth are equal."""
-    sessions = query_for_window(RSession).order_by(RSession.id).all()
-    exact = [
-        rs for rs in sessions
-        if (rs.name, rs.year, rs.term) == (exam_entry.academic_session, exam_entry.year, exam_entry.term)
-    ]
-    if exact:
-        return exact[0]
-    for rs in sessions:
-        if (
-            rs.year and exam_entry.year
-            and _sessions_match(rs.name, exam_entry.academic_session)
-            and _years_match(rs.year, exam_entry.year)
-            and _terms_match(rs.term, exam_entry.term)
-        ):
-            return rs
-    return None
+    window_id = exam_entry.window_id or get_effective_window_id(admin_override=False)
+    return _find_rsession(window_id, exam_entry.academic_session, exam_entry.year, exam_entry.term)
 
 def _scrutiny_row_total(row):
     """Return the rounded total shown on the scrutiny sheet, or None if no mark was entered."""
@@ -754,17 +948,44 @@ def _scrutiny_row_total(row):
 def _scrutinized_part_totals(result_session, subject):
     """Map each part to {student ID: rounded total} from exam entries whose scrutiny is complete."""
     totals = {'part_a': {}, 'part_b': {}}
+    # Retake students sit in a sheet of another semester, or of the relevant course code.
+    filters = [
+        StudentCourseRegistration.course_code == subject.code,
+        StudentCourseRegistration.status.in_(_RESULT_REGISTRATION_STATUSES),
+    ]
+    _append_registration_window_filter(filters, session=result_session)
+    home_ids = _home_registration_ids(result_session)
+    away_codes = {
+        _exam_student_key(reg.student.student_id): {
+            subject.code,
+            (reg.relevant_course_code or '').strip() if _is_retake_remark(reg.remark) else subject.code,
+        }
+        for reg in StudentCourseRegistration.query.filter(*filters).all()
+        if reg.student and _is_away_registration(reg)
+        and reg.id in home_ids
+    }
+    codes = {subject.code}.union(*away_codes.values()) - {''}
+    is_pg = _canonical_year_label(result_session.year) == 'llm'
     entries = query_for_window(ExamPaperEvaluation).filter(
-        ExamPaperEvaluation.course_code == subject.code,
+        ExamPaperEvaluation.course_code.in_(codes),
         ExamPaperEvaluation.is_external_subject.is_(False),
         ExamPaperEvaluation.scrutinizer_invites.any(status='accepted', is_complete=True),
     ).order_by(ExamPaperEvaluation.archived.asc(), ExamPaperEvaluation.id.desc()).all()
-    for entry in entries:
-        if not (
-            _sessions_match(entry.academic_session, result_session.name)
+
+    def is_own_sheet(entry):
+        return (
+            entry.course_code == subject.code
             and _years_match(entry.year, result_session.year)
             and _terms_match(entry.term, result_session.term)
-        ):
+        )
+
+    # The course's own sheet of this semester comes first, then its other sheets.
+    entries.sort(key=lambda entry: (not is_own_sheet(entry), entry.course_code != subject.code))
+    for entry in entries:
+        if not _sessions_match(entry.academic_session, result_session.name):
+            continue
+        own_sheet = is_own_sheet(entry)
+        if not own_sheet and (_canonical_year_label(entry.year) == 'llm') != is_pg:
             continue
         field = _exam_entry_part_field(entry)
         if not field or not entry.marks_data:
@@ -776,6 +997,8 @@ def _scrutinized_part_totals(result_session, subject):
             continue
         for row in rows:
             student_key = _exam_student_key(row.get('student_id'))
+            if not own_sheet and entry.course_code not in away_codes.get(student_key, ()):
+                continue
             total = _scrutiny_row_total(row)
             if student_key and total is not None:
                 totals[field].setdefault(student_key, total)
@@ -804,20 +1027,9 @@ def _get_rsubject_or_404(subject_id, session_id=None):
         abort(404)
     return subject
 
-def _registration_semester_clause(year, term):
-    """Match a registration by its running semester or by the course's own semester."""
-    def pair(year_column, term_column):
-        clauses = []
-        if year:
-            clauses.append(year_column.in_(_year_registration_variants(year)))
-        if term:
-            clauses.append(term_column.in_(_term_registration_variants(term)))
-        return and_(true(), *clauses)
-
-    return or_(
-        pair(StudentCourseRegistration.year, StudentCourseRegistration.term),
-        pair(StudentCourseRegistration.source_year, StudentCourseRegistration.source_term),
-    )
+def _home_registration_clause(session):
+    """Limit a query to the registrations that belong to this result session."""
+    return StudentCourseRegistration.id.in_(_home_registration_ids(session))
 
 def _build_original_course_registration_filters(student_profile_ids, subject_code, session_name=None, year=None, term=None, statuses=None, window_id=None, result_session=None):
     """Build strict filters anchored to original course_code context only."""
@@ -832,7 +1044,7 @@ def _build_original_course_registration_filters(student_profile_ids, subject_cod
         filters.append(StudentCourseRegistration.status == 'finalized')
     if session_name:
         filters.append(StudentCourseRegistration.academic_session == session_name)
-    filters.append(_registration_semester_clause(year, term))
+    filters.append(_home_registration_clause(result_session))
     _append_registration_window_filter(filters, session=result_session, window_id=window_id)
     return filters
 
@@ -882,7 +1094,7 @@ def _load_course_management_retake_lookup(session, subject_codes, rstudents):
     ]
     if session.name:
         filters.append(StudentCourseRegistration.academic_session == session.name)
-    filters.append(_registration_semester_clause(session.year, session.term))
+    filters.append(_home_registration_clause(session))
 
     window_id = getattr(session, 'window_id', None)
     if window_id is None:
@@ -924,7 +1136,7 @@ def _load_course_management_remark_lookup(session, subject_codes, rstudents):
     ]
     if session.name:
         filters.append(StudentCourseRegistration.academic_session == session.name)
-    filters.append(_registration_semester_clause(session.year, session.term))
+    filters.append(_home_registration_clause(session))
 
     window_id = getattr(session, 'window_id', None)
     if window_id is None:
@@ -1109,7 +1321,7 @@ def _course_management_session_registration_filters(session, profile_ids, subjec
     ]
     if session.name:
         filters.append(StudentCourseRegistration.academic_session == session.name)
-    filters.append(_registration_semester_clause(session.year, session.term))
+    filters.append(_home_registration_clause(session))
 
     window_id = getattr(session, 'window_id', None)
     if window_id is None:
@@ -1207,7 +1419,7 @@ def _get_registered_students_for_session(session_id):
         RSubject.session_id == session_id
     ).distinct().all()
     registered_ids.update(row[0] for row in mark_student_ids)
-    registered_ids.difference_update(_prefixless_duplicate_ids(session))
+    registered_ids.difference_update(_hidden_rstudent_ids(session))
 
     if not registered_ids:
         return []
@@ -1417,32 +1629,357 @@ def _footer(canvas, doc):
     canvas.drawRightString(letter[0] - 40, 30, page_number_text)
     canvas.restoreState()
 
+def _auto_load_subjects(session, notify=True):
+    """Add the offered and registered courses of a result session that are missing."""
+    session_id = session.id
+    # Auto-load subjects from curriculum based on session/year/term
+    # First verify session, year, and term before loading
+    try:
+        from blueprints.course_management.models import CurriculumYearTerm, Course
+        
+        # Verify that session has required fields
+        if not session.name or not session.term:
+            current_app.logger.warning(f'Cannot auto-load subjects: session missing name or term. Session ID: {session_id}')
+        else:
+            # Find CurriculumYearTerm matching the session's academic_session, year, and term
+            # ALL three must match: academic_session, year, and term
+            query_cyt = query_for_window(CurriculumYearTerm).filter(
+                CurriculumYearTerm.academic_session == session.name,
+                CurriculumYearTerm.term == session.term
+            )
+            # Year is required - filter by it
+            if session.year:
+                query_cyt = query_cyt.filter(CurriculumYearTerm.year == session.year)
+            else:
+                # If year is not provided, we cannot match accurately
+                current_app.logger.warning(f'Cannot auto-load subjects: session missing year. Session ID: {session_id}')
+                query_cyt = None
+            
+            matching_cyt = query_cyt.first() if query_cyt else None
+            
+            if matching_cyt and matching_cyt.curriculum_id:
+                # Verify that the matching CurriculumYearTerm actually matches all three fields
+                cyt_matches = (
+                    matching_cyt.academic_session == session.name and
+                    matching_cyt.term == session.term and
+                    (not session.year or matching_cyt.year == session.year)
+                )
+                
+                if not cyt_matches:
+                    current_app.logger.warning(f'CurriculumYearTerm does not match session criteria. Session: {session.name}/{session.year}/{session.term}, CYT: {matching_cyt.academic_session}/{matching_cyt.year}/{matching_cyt.term}')
+                else:
+                    # Get existing subject codes to avoid duplicates
+                    existing_codes = {s.code for s in RSubject.query.filter_by(session_id=session_id).all()}
+                    
+                    # Load offered courses from the curriculum
+                    # Then filter strictly by year/term
+                    window_id = get_effective_window_id(admin_override=False) or 1
+                    course_query = Course.query.filter_by(curriculum_id=matching_cyt.curriculum_id)
+                    all_courses = filter_offered_courses(course_query, window_id=window_id).all()
+                    
+                    # Strictly filter courses by year/term - must match exactly
+                    courses = []
+                    session_year_normalized = str(session.year).strip().lower() if session.year else None
+                    session_term_normalized = str(session.term).strip().lower() if session.term else None
+                    
+                    for course in all_courses:
+                        # Check stored year/term first
+                        course_year = course.year
+                        course_term = course.term
+                        
+                        # If not stored, use derived from course code
+                        if not course_year:
+                            course_year = course.derived_year
+                        if not course_term:
+                            course_term = course.derived_term
+                        
+                        # If course has no year/term at all (neither stored nor derived), skip it
+                        if not course_year or not course_term:
+                            continue
+                        
+                        # Normalize for comparison
+                        course_year_normalized = str(course_year).strip().lower() if course_year else None
+                        course_term_normalized = str(course_term).strip().lower() if course_term else None
+                        
+                        # Both year and term must match EXACTLY - if session has year/term, course must match
+                        year_match = False
+                        term_match = False
+                        
+                        if session_year_normalized:
+                            year_match = (course_year_normalized and 
+                                         session_year_normalized == course_year_normalized)
+                        else:
+                            # If session has no year, we can't match accurately
+                            year_match = False
+                        
+                        if session_term_normalized:
+                            term_match = (course_term_normalized and 
+                                         session_term_normalized == course_term_normalized)
+                        else:
+                            # If session has no term, we can't match accurately
+                            term_match = False
+                        
+                        if year_match and term_match:
+                            courses.append(course)
+                    
+                    if courses:
+                        subjects_to_add = []
+                        for course in courses:
+                            if course.course_code in existing_codes:
+                                continue
+                            
+                            subject_type = _determine_subject_type(course)
+                            
+                            # Determine dissertation_type if applicable
+                            dissertation_type = None
+                            if course.course_type == 'Dissertation Proposal (PG)':
+                                dissertation_type = 'Type1'
+                            elif course.course_type == 'Dissertation Defence (PG)':
+                                dissertation_type = 'Type2'
+                            
+                            subject = RSubject(
+                                code=course.course_code,
+                                name=course.course_name,
+                                credit=course.credit,
+                                subject_type=subject_type,
+                                dissertation_type=dissertation_type,
+                                session_id=session_id
+                            )
+                            subjects_to_add.append(subject)
+                            existing_codes.add(course.course_code)
+                        
+                        if subjects_to_add:
+                            db.session.bulk_save_objects(subjects_to_add)
+                            db.session.commit()
+                            if notify:
+                                flash(f'Auto-loaded {len(subjects_to_add)} subject(s) from curriculum for {session.name} - Year {session.year} - Term {session.term}.', 'success')
+
+            # Second pass: ensure running-context registered subjects are present in Result Subjects.
+            # This keeps retake/regular results inside the same running session/year/term.
+            if session.name and session.year and session.term:
+                existing_codes = {
+                    (s.code or '').strip()
+                    for s in RSubject.query.filter_by(session_id=session_id).all()
+                    if (s.code or '').strip()
+                }
+
+                registered_rows = StudentCourseRegistration.query.filter(
+                    StudentCourseRegistration.academic_session == session.name,
+                    _home_registration_clause(session),
+                    StudentCourseRegistration.status.in_(['draft', 'pending', 'finalized']),
+                    window_rows_clause(
+                        StudentCourseRegistration,
+                        getattr(session, 'window_id', None) or get_effective_window_id(admin_override=False),
+                    ),
+                ).all()
+
+                registered_by_code = {}
+                for reg in registered_rows:
+                    code = (reg.course_code or '').strip()
+                    if not code:
+                        continue
+                    prev = registered_by_code.get(code)
+                    if prev is None or (reg.updated_at or reg.created_at or datetime.min) > (prev.updated_at or prev.created_at or datetime.min):
+                        registered_by_code[code] = reg
+
+                missing_codes = [code for code in registered_by_code.keys() if code not in existing_codes]
+                if missing_codes:
+                    canonical_courses = Course.query.filter(
+                        Course.course_code.in_(missing_codes)
+                    ).order_by(Course.id.desc()).all()
+                    course_by_code = {}
+                    for c in canonical_courses:
+                        code = (c.course_code or '').strip()
+                        if code and code not in course_by_code:
+                            course_by_code[code] = c
+
+                    reg_synced_subjects = []
+                    for code in missing_codes:
+                        reg = registered_by_code.get(code)
+                        if not reg:
+                            continue
+
+                        canonical_course = course_by_code.get(code)
+                        dissertation_type = None
+                        if canonical_course:
+                            subject_name = canonical_course.course_name
+                            subject_credit = canonical_course.credit
+                            subject_type = _determine_subject_type(canonical_course)
+                            if canonical_course.course_type == 'Dissertation Proposal (PG)':
+                                dissertation_type = 'Type1'
+                            elif canonical_course.course_type == 'Dissertation Defence (PG)':
+                                dissertation_type = 'Type2'
+                        else:
+                            raw_course_type = (reg.course_type or '').strip().lower()
+                            subject_name = reg.course_name or code
+                            subject_credit = float(reg.credit or 0)
+                            if 'dissertation proposal' in raw_course_type:
+                                subject_type = 'Dissertation'
+                                dissertation_type = 'Type1'
+                            elif 'dissertation defence' in raw_course_type:
+                                subject_type = 'Dissertation'
+                                dissertation_type = 'Type2'
+                            elif 'dissertation' in raw_course_type:
+                                subject_type = 'Dissertation'
+                            elif 'sessional' in raw_course_type:
+                                subject_type = 'Sessional'
+                            elif 'viva' in raw_course_type:
+                                subject_type = 'Viva'
+                            else:
+                                subject_type = 'Theory'
+
+                        reg_synced_subjects.append(
+                            RSubject(
+                                code=code,
+                                name=subject_name,
+                                credit=subject_credit,
+                                subject_type=subject_type,
+                                dissertation_type=dissertation_type,
+                                session_id=session_id
+                            )
+                        )
+
+                    if reg_synced_subjects:
+                        db.session.bulk_save_objects(reg_synced_subjects)
+                        db.session.commit()
+                        if notify:
+                            flash(
+                                f'Auto-synced {len(reg_synced_subjects)} subject(s) from running course registrations for '
+                                f'{session.name} - Year {session.year} - Term {session.term}.',
+                                'info'
+                            )
+    except Exception as e:
+        current_app.logger.error(f'Error auto-loading subjects: {str(e)}', exc_info=True)
+        db.session.rollback()
+
+def _find_rsession(window_id, name, year, term):
+    """Find a result session of one window, archived ones included.
+
+    Labels such as LLM and Fifth are the same year. Running sessions come first.
+    """
+    sessions = RSession.query.filter(
+        window_rows_clause(RSession, window_id)
+    ).order_by(RSession.is_archived.asc(), RSession.id.asc()).all()
+    for rs in sessions:
+        if (rs.name, rs.year, rs.term) == (name, year, term):
+            return rs
+    for rs in sessions:
+        if (
+            rs.year and year
+            and _sessions_match(rs.name, name)
+            and _years_match(rs.year, year)
+            and _terms_match(rs.term, term)
+        ):
+            return rs
+    return None
+
+def _create_rsession_once(window_id, name, year, term):
+    """Create a result session unless the window already has it. Returns (session, created)."""
+    from blueprints.course_management.models import OperationalWindow
+
+    existing = _find_rsession(window_id, name, year, term)
+    if existing:
+        return existing, False
+    # Two people may open the page together: take turns on the window row, then look again.
+    db.session.commit()
+    OperationalWindow.query.filter_by(id=window_id).with_for_update().first()
+    existing = _find_rsession(window_id, name, year, term)
+    if existing:
+        db.session.commit()
+        return existing, False
+    session = RSession(name=name, year=year, term=term, window_id=window_id)
+    db.session.add(session)
+    db.session.commit()
+    current_app.logger.info(f'Auto-created RSession: {name} - Year {year} - Term {term}')
+    return session, True
+
+def _active_semester_keys(window_id=None):
+    """(session, year, term) of every active semester in the window."""
+    if window_id is None:
+        window_id = get_effective_window_id(admin_override=False)
+    if window_id is None or not get_active_semesters:
+        return []
+    return list(dict.fromkeys(
+        (sem.academic_session, sem.year, sem.term)
+        for sem in get_active_semesters(window_id=window_id)
+        if sem.academic_session and sem.year and sem.term
+    ))
+
+def _window_rsessions():
+    """All result sessions of the current window, newest first."""
+    window_id = get_effective_window_id(admin_override=False)
+    return RSession.query.filter(
+        window_rows_clause(RSession, window_id)
+    ).order_by(RSession.created_at.desc()).all()
+
+def _active_semesters_with_students(window_id):
+    """Active semesters that students are running in.
+
+    A semester that is active only because some of its courses are retaken by students
+    of another semester gets no result of its own.
+    """
+    homes = {
+        (_normalize_session_name(name), _semester_order(year, term) or (year, term))
+        for name, year, term in _home_semesters(window_id).values()
+    }
+    return [
+        (name, year, term) for name, year, term in _active_semester_keys(window_id)
+        if (_normalize_session_name(name), _semester_order(year, term) or (year, term)) in homes
+    ]
+
+def _has_own_marks(session):
+    """True when marks exist for students who are not only visiting for a retake."""
+    hidden = _hidden_rstudent_ids(session)
+    return db.session.query(RMark.id).join(RStudent, RStudent.id == RMark.student_id).filter(
+        RStudent.session_id == session.id, RStudent.id.notin_(hidden)
+    ).first() is not None
+
+def _current_result_session_ids(sessions):
+    """Ids of the result sessions to list: active, with students or marks of their own."""
+    window_id = get_effective_window_id(admin_override=False)
+    active = _active_semester_keys(window_id)
+    with_students = _active_semesters_with_students(window_id)
+
+    def is_one_of(session, semesters):
+        return bool(session.year and session.term) and any(
+            _sessions_match(session.name, name)
+            and _years_match(session.year, year)
+            and _terms_match(session.term, term)
+            for name, year, term in semesters
+        )
+
+    return {
+        rs.id for rs in sessions
+        if not rs.is_archived
+        and is_one_of(rs, active)
+        and (is_one_of(rs, with_students) or _has_own_marks(rs))
+    }
+
+def _ensure_active_result_sessions():
+    """Give every active semester that has students a result session with its courses.
+
+    Marks of Sessional, Viva and Dissertation courses are typed in directly, so the
+    session must not wait for a scrutiny to be completed. Archived sessions stay archived.
+    """
+    window_id = get_effective_window_id(admin_override=False)
+    try:
+        for name, year, term in _active_semesters_with_students(window_id):
+            session, _created = _create_rsession_once(window_id, name, year, term)
+            if not session.is_archived:
+                _auto_load_subjects(session, notify=False)
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.error(f'Could not prepare result sessions: {exc}', exc_info=True)
+
 @result_management_bp.route('/')
 @login_required
 def index():
-    # Start with base query
-    query = query_for_window(RSession).filter_by(is_archived=False)
-    
-    # Apply active semester filtering for non-admin users (window-scoped).
-    # NOTE: RSession uses `name` for academic session (no `academic_session` column),
-    # so we cannot use generic filter_by_active_semester() directly.
-    if not is_admin(current_user) and get_active_semesters:
-        from utils.semester_utils import get_active_semesters_for_user
-        active_semesters = get_active_semesters_for_user(admin_override=False)
-        if active_semesters:
-            from sqlalchemy import or_, and_
-            conditions = []
-            for sem in active_semesters:
-                conditions.append(and_(
-                    RSession.name == sem.academic_session,
-                    RSession.year == sem.year,
-                    RSession.term == sem.term
-                ))
-            query = query.filter(or_(*conditions)) if conditions else query.filter(False)
-        else:
-            query = query.filter(False)
-    
-    all_sessions = query.order_by(RSession.created_at.desc()).all()
+    _ensure_active_result_sessions()
+
+    # Everyone, admins included, sees only the active semesters of the current window.
+    window_sessions = _window_rsessions()
+    current_ids = _current_result_session_ids(window_sessions)
+    all_sessions = [rs for rs in window_sessions if rs.id in current_ids]
     
     # Filter sessions based on user access
     if is_admin(current_user) or _is_head_user():
@@ -1462,7 +1999,10 @@ def index():
 @result_management_bp.route('/archived')
 @login_required
 def archived_sessions():
-    all_sessions = query_for_window(RSession).filter_by(is_archived=True).order_by(RSession.created_at.desc()).all()
+    # Sessions of semesters that are no longer active are kept here with the archived ones.
+    window_sessions = _window_rsessions()
+    current_ids = _current_result_session_ids(window_sessions)
+    all_sessions = [rs for rs in window_sessions if rs.id not in current_ids]
     
     # Filter sessions based on user access
     if is_admin(current_user) or _is_head_user():
@@ -1590,11 +2130,15 @@ def add_session():
         }
 
         if name and term and (name, year or '', term) in valid_triplets:
-            new_session = RSession(name=name, term=term, year=year)
-            stamp_window_id(new_session)
-            db.session.add(new_session)
-            db.session.commit()
-            flash('Session added successfully from active semester configuration.', 'success')
+            new_session, created = _create_rsession_once(
+                get_effective_window_id(admin_override=False) or 1, name, year, term
+            )
+            if created:
+                flash('Session added successfully from active semester configuration.', 'success')
+            elif new_session.is_archived:
+                flash('This session already exists in the archive. Unarchive it instead.', 'warning')
+            else:
+                flash('This session already exists.', 'warning')
             return redirect(url_for('result_management.index'))
         else:
             flash('Please select Session/Year/Term from active semester configuration.', 'danger')
@@ -1953,224 +2497,7 @@ def add_subject(session_id):
         return redirect(url_for('result_management.add_subject', session_id=session_id))
     
     # GET request - show form
-    # Auto-load subjects from curriculum based on session/year/term
-    # First verify session, year, and term before loading
-    try:
-        from blueprints.course_management.models import CurriculumYearTerm, Course
-        
-        # Verify that session has required fields
-        if not session.name or not session.term:
-            current_app.logger.warning(f'Cannot auto-load subjects: session missing name or term. Session ID: {session_id}')
-        else:
-            # Find CurriculumYearTerm matching the session's academic_session, year, and term
-            # ALL three must match: academic_session, year, and term
-            query_cyt = query_for_window(CurriculumYearTerm).filter(
-                CurriculumYearTerm.academic_session == session.name,
-                CurriculumYearTerm.term == session.term
-            )
-            # Year is required - filter by it
-            if session.year:
-                query_cyt = query_cyt.filter(CurriculumYearTerm.year == session.year)
-            else:
-                # If year is not provided, we cannot match accurately
-                current_app.logger.warning(f'Cannot auto-load subjects: session missing year. Session ID: {session_id}')
-                query_cyt = None
-            
-            matching_cyt = query_cyt.first() if query_cyt else None
-            
-            if matching_cyt and matching_cyt.curriculum_id:
-                # Verify that the matching CurriculumYearTerm actually matches all three fields
-                cyt_matches = (
-                    matching_cyt.academic_session == session.name and
-                    matching_cyt.term == session.term and
-                    (not session.year or matching_cyt.year == session.year)
-                )
-                
-                if not cyt_matches:
-                    current_app.logger.warning(f'CurriculumYearTerm does not match session criteria. Session: {session.name}/{session.year}/{session.term}, CYT: {matching_cyt.academic_session}/{matching_cyt.year}/{matching_cyt.term}')
-                else:
-                    # Get existing subject codes to avoid duplicates
-                    existing_codes = {s.code for s in RSubject.query.filter_by(session_id=session_id).all()}
-                    
-                    # Load offered courses from the curriculum
-                    # Then filter strictly by year/term
-                    window_id = get_effective_window_id(admin_override=False) or 1
-                    course_query = Course.query.filter_by(curriculum_id=matching_cyt.curriculum_id)
-                    all_courses = filter_offered_courses(course_query, window_id=window_id).all()
-                    
-                    # Strictly filter courses by year/term - must match exactly
-                    courses = []
-                    session_year_normalized = str(session.year).strip().lower() if session.year else None
-                    session_term_normalized = str(session.term).strip().lower() if session.term else None
-                    
-                    for course in all_courses:
-                        # Check stored year/term first
-                        course_year = course.year
-                        course_term = course.term
-                        
-                        # If not stored, use derived from course code
-                        if not course_year:
-                            course_year = course.derived_year
-                        if not course_term:
-                            course_term = course.derived_term
-                        
-                        # If course has no year/term at all (neither stored nor derived), skip it
-                        if not course_year or not course_term:
-                            continue
-                        
-                        # Normalize for comparison
-                        course_year_normalized = str(course_year).strip().lower() if course_year else None
-                        course_term_normalized = str(course_term).strip().lower() if course_term else None
-                        
-                        # Both year and term must match EXACTLY - if session has year/term, course must match
-                        year_match = False
-                        term_match = False
-                        
-                        if session_year_normalized:
-                            year_match = (course_year_normalized and 
-                                         session_year_normalized == course_year_normalized)
-                        else:
-                            # If session has no year, we can't match accurately
-                            year_match = False
-                        
-                        if session_term_normalized:
-                            term_match = (course_term_normalized and 
-                                         session_term_normalized == course_term_normalized)
-                        else:
-                            # If session has no term, we can't match accurately
-                            term_match = False
-                        
-                        if year_match and term_match:
-                            courses.append(course)
-                    
-                    if courses:
-                        subjects_to_add = []
-                        for course in courses:
-                            if course.course_code in existing_codes:
-                                continue
-                            
-                            subject_type = _determine_subject_type(course)
-                            
-                            # Determine dissertation_type if applicable
-                            dissertation_type = None
-                            if course.course_type == 'Dissertation Proposal (PG)':
-                                dissertation_type = 'Type1'
-                            elif course.course_type == 'Dissertation Defence (PG)':
-                                dissertation_type = 'Type2'
-                            
-                            subject = RSubject(
-                                code=course.course_code,
-                                name=course.course_name,
-                                credit=course.credit,
-                                subject_type=subject_type,
-                                dissertation_type=dissertation_type,
-                                session_id=session_id
-                            )
-                            subjects_to_add.append(subject)
-                            existing_codes.add(course.course_code)
-                        
-                        if subjects_to_add:
-                            db.session.bulk_save_objects(subjects_to_add)
-                            db.session.commit()
-                            flash(f'Auto-loaded {len(subjects_to_add)} subject(s) from curriculum for {session.name} - Year {session.year} - Term {session.term}.', 'success')
-
-            # Second pass: ensure running-context registered subjects are present in Result Subjects.
-            # This keeps retake/regular results inside the same running session/year/term.
-            if session.name and session.year and session.term:
-                existing_codes = {
-                    (s.code or '').strip()
-                    for s in RSubject.query.filter_by(session_id=session_id).all()
-                    if (s.code or '').strip()
-                }
-
-                registered_rows = StudentCourseRegistration.query.filter(
-                    StudentCourseRegistration.academic_session == session.name,
-                    StudentCourseRegistration.year == session.year,
-                    StudentCourseRegistration.term == session.term,
-                    StudentCourseRegistration.status.in_(['draft', 'pending', 'finalized']),
-                    window_rows_clause(
-                        StudentCourseRegistration,
-                        getattr(session, 'window_id', None) or get_effective_window_id(admin_override=False),
-                    ),
-                ).all()
-
-                registered_by_code = {}
-                for reg in registered_rows:
-                    code = (reg.course_code or '').strip()
-                    if not code:
-                        continue
-                    prev = registered_by_code.get(code)
-                    if prev is None or (reg.updated_at or reg.created_at or datetime.min) > (prev.updated_at or prev.created_at or datetime.min):
-                        registered_by_code[code] = reg
-
-                missing_codes = [code for code in registered_by_code.keys() if code not in existing_codes]
-                if missing_codes:
-                    canonical_courses = Course.query.filter(
-                        Course.course_code.in_(missing_codes)
-                    ).order_by(Course.id.desc()).all()
-                    course_by_code = {}
-                    for c in canonical_courses:
-                        code = (c.course_code or '').strip()
-                        if code and code not in course_by_code:
-                            course_by_code[code] = c
-
-                    reg_synced_subjects = []
-                    for code in missing_codes:
-                        reg = registered_by_code.get(code)
-                        if not reg:
-                            continue
-
-                        canonical_course = course_by_code.get(code)
-                        dissertation_type = None
-                        if canonical_course:
-                            subject_name = canonical_course.course_name
-                            subject_credit = canonical_course.credit
-                            subject_type = _determine_subject_type(canonical_course)
-                            if canonical_course.course_type == 'Dissertation Proposal (PG)':
-                                dissertation_type = 'Type1'
-                            elif canonical_course.course_type == 'Dissertation Defence (PG)':
-                                dissertation_type = 'Type2'
-                        else:
-                            raw_course_type = (reg.course_type or '').strip().lower()
-                            subject_name = reg.course_name or code
-                            subject_credit = float(reg.credit or 0)
-                            if 'dissertation proposal' in raw_course_type:
-                                subject_type = 'Dissertation'
-                                dissertation_type = 'Type1'
-                            elif 'dissertation defence' in raw_course_type:
-                                subject_type = 'Dissertation'
-                                dissertation_type = 'Type2'
-                            elif 'dissertation' in raw_course_type:
-                                subject_type = 'Dissertation'
-                            elif 'sessional' in raw_course_type:
-                                subject_type = 'Sessional'
-                            elif 'viva' in raw_course_type:
-                                subject_type = 'Viva'
-                            else:
-                                subject_type = 'Theory'
-
-                        reg_synced_subjects.append(
-                            RSubject(
-                                code=code,
-                                name=subject_name,
-                                credit=subject_credit,
-                                subject_type=subject_type,
-                                dissertation_type=dissertation_type,
-                                session_id=session_id
-                            )
-                        )
-
-                    if reg_synced_subjects:
-                        db.session.bulk_save_objects(reg_synced_subjects)
-                        db.session.commit()
-                        flash(
-                            f'Auto-synced {len(reg_synced_subjects)} subject(s) from running course registrations for '
-                            f'{session.name} - Year {session.year} - Term {session.term}.',
-                            'info'
-                        )
-    except Exception as e:
-        current_app.logger.error(f'Error auto-loading subjects: {str(e)}', exc_info=True)
-        # Don't show error to user, just log it
+    _auto_load_subjects(session)
     
     subjects = RSubject.query.filter_by(session_id=session_id).all()
     
@@ -2581,32 +2908,49 @@ def clear_exam_marks_from_result_management(exam_entry_id):
             return result
         
         
-        # Find the corresponding RSession
+        # Marks in the result of the exam's own semester
+        r_marks = {}
         r_session = _find_rsession_for_exam_entry(exam_entry)
-        
-        if not r_session:
-            result['message'] = f'No Result Management session found for {exam_entry.academic_session} {exam_entry.year} {exam_entry.term}'
-            result['errors'].append(result['message'])
-            # Don't return error - session might not exist yet, which is fine
-            return result
-        
-        # Find the corresponding RSubject
         r_subject = RSubject.query.filter_by(
-            code=exam_entry.course_code,
-            session_id=r_session.id
-        ).first()
-        
-        if not r_subject:
-            result['message'] = f'No Result Management subject found for course {exam_entry.course_code}'
+            code=exam_entry.course_code, session_id=r_session.id
+        ).first() if r_session else None
+        if r_subject:
+            r_marks.update((mark.id, mark) for mark in RMark.query.filter_by(subject_id=r_subject.id).all())
+
+        # Marks of retake students, kept in the semester they are running in
+        try:
+            rows = json.loads(exam_entry.marks_data or '{}').get('rows', [])
+        except (json.JSONDecodeError, AttributeError):
+            rows = []
+        entry_window_id = exam_entry.window_id or get_effective_window_id(admin_override=False)
+        for row in rows:
+            typed_id = str(row.get('student_id', '')).strip()
+            profile = _find_student_profile_for_exam_id(typed_id, exam_entry) if typed_id else None
+            if not profile:
+                continue
+            name, year, term, code = _exam_row_target(profile, exam_entry)
+            home = _find_rsession(entry_window_id, name, year, term)
+            if not home:
+                continue
+            for mark in RMark.query.join(RStudent, RStudent.id == RMark.student_id).join(
+                RSubject, RSubject.id == RMark.subject_id
+            ).filter(
+                RStudent.session_id == home.id, RStudent.student_id == profile.student_id,
+                RSubject.session_id == home.id, RSubject.code == code,
+            ).all():
+                r_marks[mark.id] = mark
+
+        if not r_subject and not r_marks:
+            # The result may not exist yet, which is fine.
+            result['message'] = (
+                f'No Result Management subject found for {exam_entry.course_code} '
+                f'({exam_entry.academic_session} {exam_entry.year} {exam_entry.term})'
+            )
             result['errors'].append(result['message'])
-            # Don't return error - subject might not exist yet, which is fine
             return result
-        
-        # Get all RMark entries for this subject
-        r_marks = RMark.query.filter_by(subject_id=r_subject.id).all()
         
         # Clear marks based on section
-        for r_mark in r_marks:
+        for r_mark in r_marks.values():
             updated = False
             if clear_part_a and r_mark.part_a is not None:
                 r_mark.part_a = None
@@ -2682,63 +3026,6 @@ def sync_exam_marks_to_result_management(exam_entry_id):
             result['errors'].append(result['message'])
             return result
         
-        # Step 1: Find or create RSession
-        r_session = _find_rsession_for_exam_entry(exam_entry)
-        
-        
-        if not r_session:
-            # Auto-create RSession if Head of Discipline hasn't created it
-            r_session = RSession(
-                name=exam_entry.academic_session,
-                year=exam_entry.year,
-                term=exam_entry.term,
-                batch=exam_entry.batch,
-                curriculum_id=None,  # Can be set later by Head of Discipline
-                is_archived=False
-            )
-            stamp_window_id(r_session, window_id=exam_entry.window_id)
-            db.session.add(r_session)
-            db.session.flush()  # Get the ID
-            result['session_created'] = True
-            current_app.logger.info(f'Auto-created RSession: {r_session.name} - Year {r_session.year} - Term {r_session.term}')
-        
-        # Step 2: Find or create RSubject
-        r_subject = RSubject.query.filter_by(
-            code=exam_entry.course_code,
-            session_id=r_session.id
-        ).first()
-        
-        
-        if not r_subject:
-            # Try to get credit from Course model
-            credit = 3.0  # Default
-            course = Course.query.filter_by(course_code=exam_entry.course_code).first()
-            if course:
-                credit = course.credit
-            
-            # Determine subject type and dissertation type from course if available
-            subject_type = 'Theory'  # Default
-            dissertation_type = None
-            if course:
-                subject_type = _determine_subject_type(course)
-                if course.course_type == 'Dissertation Proposal (PG)':
-                    dissertation_type = 'Type1'
-                elif course.course_type == 'Dissertation Defence (PG)':
-                    dissertation_type = 'Type2'
-            
-            r_subject = RSubject(
-                code=exam_entry.course_code,
-                name=exam_entry.course_name,
-                credit=credit,
-                subject_type=subject_type,
-                dissertation_type=dissertation_type,
-                session_id=r_session.id
-            )
-            db.session.add(r_subject)
-            db.session.flush()  # Get the ID
-            result['subject_created'] = True
-            current_app.logger.info(f'Auto-created RSubject: {r_subject.code} - {r_subject.name}')
-        
         # Step 3: Parse marks_data JSON
         try:
             exam_marks = json.loads(exam_entry.marks_data)
@@ -2755,6 +3042,59 @@ def sync_exam_marks_to_result_management(exam_entry_id):
             result['errors'].append(result['message'])
             return result
         
+        # Each student's marks go to the semester they are running in. For a retake student
+        # that is not the semester of the course, so results are opened only when needed.
+        places = {}
+        profiles = {}
+        entry_window_id = exam_entry.window_id or get_effective_window_id(admin_override=False)
+        for row in rows:
+            typed_id = str(row.get('student_id', '')).strip()
+            if not typed_id or typed_id in profiles:
+                continue
+            profile = _find_student_profile_for_exam_id(typed_id, exam_entry)
+            target = _exam_row_target(profile, exam_entry)
+            profiles[typed_id] = (profile, target)
+            if target in places:
+                continue
+            name, year, term, code = target
+            r_session = _find_rsession(entry_window_id, name, year, term)
+            if not r_session:
+                r_session = RSession(
+                    name=name, year=year, term=term,
+                    batch=exam_entry.batch if (year, term) == (exam_entry.year, exam_entry.term) else None,
+                    curriculum_id=None,  # Can be set later by Head of Discipline
+                    is_archived=False
+                )
+                stamp_window_id(r_session, window_id=exam_entry.window_id)
+                db.session.add(r_session)
+                db.session.flush()
+                result['session_created'] = True
+                current_app.logger.info(f'Auto-created RSession: {name} - Year {year} - Term {term}')
+            r_subject = RSubject.query.filter_by(code=code, session_id=r_session.id).first()
+            if not r_subject:
+                course = Course.query.filter_by(course_code=code).first()
+                dissertation_type = None
+                if course and course.course_type == 'Dissertation Proposal (PG)':
+                    dissertation_type = 'Type1'
+                elif course and course.course_type == 'Dissertation Defence (PG)':
+                    dissertation_type = 'Type2'
+                r_subject = RSubject(
+                    code=code,
+                    name=course.course_name if course and code != exam_entry.course_code else exam_entry.course_name,
+                    credit=course.credit if course else 3.0,
+                    subject_type=_determine_subject_type(course) if course else 'Theory',
+                    dissertation_type=dissertation_type,
+                    session_id=r_session.id
+                )
+                db.session.add(r_subject)
+                db.session.flush()
+                result['subject_created'] = True
+                current_app.logger.info(f'Auto-created RSubject: {r_subject.code} - {r_subject.name}')
+            places[target] = (r_session, r_subject)
+            if (year, term, code) != (exam_entry.year, exam_entry.term, exam_entry.course_code):
+                # Bring marks saved under the course's own semester before adding the new ones.
+                _prepare_result_students(r_session)
+
         # Step 4: Process each student row
         for row_idx, row in enumerate(rows):
             try:
@@ -2764,7 +3104,8 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                     continue
 
                 # The sheet may omit the PG prefix; use the registered student's full ID.
-                student_profile = _find_student_profile_for_exam_id(student_id_str, exam_entry)
+                student_profile, target = profiles[student_id_str]
+                r_session, r_subject = places[target]
                 if student_profile:
                     student_id_str = student_profile.student_id
                 
@@ -2785,7 +3126,7 @@ def sync_exam_marks_to_result_management(exam_entry_id):
                         student_id=student_id_str,
                         name=student_name,
                         session_id=r_session.id,
-                        year=exam_entry.year,
+                        year=r_session.year,
                         discipline=exam_entry.discipline,
                         school=exam_entry.school
                     )
@@ -3856,7 +4197,7 @@ def course_wise_result(session_id):
         
         try:
             _sync_subject_marks_retake_grades(session, selected_subject)
-            duplicate_ids = _prefixless_duplicate_ids(session)
+            duplicate_ids = _hidden_rstudent_ids(session)
 
             # If registrations exist, use them. Otherwise, query marks directly (for backward compatibility)
             if registrations_count > 0:
@@ -4094,6 +4435,8 @@ def _course_result_extra_columns(subject):
         return [RMark.attendance, RMark.continuous_assessment, RMark.part_a, RMark.part_b]
     if subject.subject_type == 'Sessional':
         return [RMark.attendance, RMark.sessional_report, RMark.sessional_viva]
+    if subject.subject_type in ('Thesis (UG)', 'Thesis I (UG)', 'Thesis II (UG)'):
+        return [RMark.attendance, RMark.thesis_evaluation, RMark.presentation]
     if subject.subject_type == 'Dissertation':
         if subject.dissertation_type == 'Type1':
             return [RMark.supervisor_assessment, RMark.proposal_presentation]
@@ -4110,7 +4453,7 @@ def _query_course_result_rows(session_id, subject):
     ]
     all_columns = base_columns + _course_result_extra_columns(subject)
     registrations_count = RCourseRegistration.query.filter_by(subject_id=subject.id).count()
-    duplicate_ids = _prefixless_duplicate_ids(RSession.query.get(session_id))
+    duplicate_ids = _hidden_rstudent_ids(RSession.query.get(session_id))
     if registrations_count > 0:
         return db.session.query(*all_columns)\
             .join(RMark, RStudent.id == RMark.student_id)\
@@ -4218,6 +4561,101 @@ def _theory_mark_split(subject, session):
     )
     return result_split('theory_ug' if is_ug else 'theory_pg')
 
+def _pdf_text(value):
+    """Escape a value for use inside a ReportLab Paragraph."""
+    from xml.sax.saxutils import escape
+    return escape(str(value)) if value not in (None, '') else ''
+
+def _sheet_style(name, size, bold=False, alignment=TA_CENTER):
+    from reportlab.lib.styles import ParagraphStyle
+    return ParagraphStyle(
+        f'sheet-{name}', fontName='Helvetica-Bold' if bold else 'Helvetica',
+        fontSize=size, leading=size * 1.22, alignment=alignment,
+    )
+
+def _descending_sizes(largest, smallest):
+    """Font sizes from largest to smallest in steps of 0.25 pt."""
+    return [quarter / 4 for quarter in range(int(largest * 4), int(smallest * 4) - 1, -1)]
+
+def _frame_width(doc):
+    return doc.width - 12     # the page frame has 6 pt padding on each side
+
+# Room to sign above each signature line; spare page height adds up to the extra.
+_SIGNATURE_GAP = 0.8 * inch
+_SIGNATURE_GAP_EXTRA = 0.4 * inch
+
+def _fits_on_one_page(elements, doc):
+    """True when the elements fit in one page frame, with a small safety margin.
+
+    When they fit, unused page height widens the space for signatures.
+    """
+    from reportlab.platypus import KeepTogether
+
+    width = _frame_width(doc)
+    # KeepTogether can only be measured while drawing, so measure its parts.
+    parts = [
+        part for element in elements
+        for part in (element._content if isinstance(element, KeepTogether) else [element])
+    ]
+    height = sum(
+        part.wrap(width, 100000)[1] + part.getSpaceBefore() + part.getSpaceAfter()
+        for part in parts
+    )
+    spare = doc.height - 12 - 4 - height
+    if spare < 0:
+        return False
+    for part in parts:
+        if isinstance(part, Spacer) and part.height == _SIGNATURE_GAP:
+            part.height += min(spare, _SIGNATURE_GAP_EXTRA)
+            break
+    return True
+
+def _signature_table(width, style):
+    """Signature lines shared by both tabulation sheets."""
+    titles = (
+        'Signature of the First Tabulator',
+        'Signature of the Chairman of the<br/>Examination Committee',
+        'Signature of the Second Tabulator',
+    )
+    cells = []
+    for title in titles:
+        cells += [Paragraph(f'{title}<br/>Date:', style), '']
+    table = Table([cells[:-1]], colWidths=[width * part for part in (0.3, 0.05, 0.3, 0.05, 0.3)])
+    table.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        *(('LINEABOVE', (column, 0), (column, 0), 0.8, colors.black) for column in (0, 2, 4)),
+    ]))
+    return table
+
+def _course_mark_columns(subject, session):
+    """Column labels and full marks for a course sheet, taken from the academic rules.
+
+    The order matches _course_result_extra_columns.
+    """
+    if subject.subject_type in ('Theory', 'Theory (UG)', 'Theory (PG)'):
+        split = _theory_mark_split(subject, session)
+        fields = [('Attendance', 'attendance'), ('C.A.', 'ca'), ('Sec. A', 'part_a'), ('Sec. B', 'part_b')]
+    elif subject.subject_type == 'Sessional':
+        split = result_split('sessional')
+        fields = [('Attendance', 'attendance'), ('Report', 'report'), ('Viva', 'viva')]
+    elif subject.subject_type == 'Dissertation' and subject.dissertation_type == 'Type1':
+        split = result_split('dissertation_proposal')
+        fields = [('Supervisor', 'supervisor'), ('Presentation', 'presentation')]
+    elif subject.subject_type == 'Dissertation':
+        split = result_split('dissertation_defence')
+        fields = [('Supervisor', 'supervisor'), ('Report', 'report'), ('Defense', 'defense')]
+    elif subject.subject_type in ('Thesis (UG)', 'Thesis I (UG)', 'Thesis II (UG)'):
+        split = result_split('thesis_ug')
+        fields = [('Contact', 'contact'), ('Evaluation', 'evaluation'), ('Presentation', 'presentation')]
+    elif subject.subject_type == 'Viva':
+        split = result_split('viva')
+        fields = [('Viva', 'viva')]
+    else:
+        return []
+    return [(label, split[key]) for label, key in fields]
+
 class CourseTabulationPDF(PDFGenerator):
     def __init__(self, buffer, subject, session, remark_by_roll=None):
         from reportlab.lib.pagesizes import A4
@@ -4228,115 +4666,87 @@ class CourseTabulationPDF(PDFGenerator):
         self.doc.title = f"Course_Result_{subject.code}"
 
     def generate_elements(self, results):
-        styles = getSampleStyleSheet()
-        # Custom styles
-        _ensure_paragraph_style(styles, 'Center', alignment=TA_CENTER)
-        _ensure_paragraph_style(styles, 'Right', alignment=TA_RIGHT)
-        _ensure_paragraph_style(styles, 'Left', alignment=TA_LEFT)
-        _ensure_paragraph_style(styles, 'Line_Data', parent=styles['Normal'], alignment=TA_CENTER, leading=14)
-        _ensure_paragraph_style(styles, 'TableCellCompact', parent=styles['Normal'], fontSize=7, wordWrap='CJK', alignment=TA_CENTER, leading=8)
-        _ensure_paragraph_style(styles, 'TableCellLeftCompact', parent=styles['Normal'], fontSize=7, wordWrap='CJK', alignment=TA_LEFT, leading=8)
-        _ensure_paragraph_style(styles, 'InfoCompact', parent=styles['Normal'], fontSize=9, leading=10)
-        
-        # Center align headers
-        styles['h1'].alignment = TA_CENTER
-        styles['h2'].alignment = TA_CENTER
-        
-        elements = []
-        
-        # Header
-        elements.append(Paragraph("Khulna University", styles['h1']))
-        elements.append(Paragraph("Course-wise Tabulation Sheet", styles['h2']))
-        elements.append(Spacer(1, 0.08*inch))
+        """Use the largest font that keeps the whole sheet on one page."""
+        for size in _descending_sizes(12, 7):
+            for row_factor in (2.1, 1.8, 1.55, 1.4, 1.3):
+                elements = self._elements_for_size(results, size, row_factor)
+                if _fits_on_one_page(elements, self.doc):
+                    return elements
+        # Too many students for one readable page: continue with a repeated header.
+        return self._elements_for_size(results, 10, 1.7)
 
-        # Info Table (compact)
-        info_data = [
-            [
-                Paragraph(f"<b>Year:</b> {self.session.year or 'N/A'}<br/><b>Discipline:</b> Law<br/><b>Course No.:</b> {self.subject.code}<br/><b>Course Title:</b> {self.subject.name}", styles['InfoCompact']),
-                Paragraph(f"<b>Term:</b> {self.session.term}<br/><b>School:</b> Law<br/><b>CH:</b> {self.subject.credit:.1f}<br/><br/><b>Session:</b> {self.session.name}", styles['InfoCompact'])
-            ]
-        ]
-        info_table = Table(info_data, colWidths=[3.6*inch, 2.0*inch])
-        info_table.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'), ('FONTSIZE', (0,0), (-1,-1), 9)]))
-        elements.append(info_table)
-        elements.append(Spacer(1, 0.08*inch))
+    def _elements_for_size(self, results, size, row_factor):
+        from reportlab.platypus import KeepTogether
 
-        # Base headers
-        base_headers = ['Student\nNo.']
-        specific_headers = []
-        # Specific headers based on subject type
-        if self.subject.subject_type in ['Theory', 'Theory (UG)', 'Theory (PG)']:
-            split = _theory_mark_split(self.subject, self.session)
-            specific_headers = [
-                f"Attendance\n({split['attendance']})",
-                f"C.A.\n({split['ca']})",
-                f"Sec. A\n({split['part_a']})",
-                f"Sec. B\n({split['part_b']})",
-            ]
-        elif self.subject.subject_type == 'Sessional':
-            specific_headers = ['Attendance\n(10)', 'Report\n(60)', 'Viva\n(30)']
-        elif self.subject.subject_type == 'Dissertation':
-            if self.subject.dissertation_type == 'Type1':
-                specific_headers = ['Supervisor\n(70)', 'Presentation\n(30)']
-            else:
-                # Type2 distribution updated per requirement: 20 + 50 + 30
-                specific_headers = ['Supervisor\n(20)', 'Report\n(50)', 'Defense\n(30)']
-        end_headers = ['Total\nMarks\n(100)', 'Grade\nPoint', 'Grade\nLetter', 'Remarks']
-        table_headers = base_headers + specific_headers + end_headers
-        data = [[Paragraph(h.replace('\n', '<br/>'), styles['TableCellCompact']) for h in table_headers]]
+        width = _frame_width(self.doc)
+        info = _sheet_style('info', max(size, 9.5), alignment=TA_LEFT)
+        header = _sheet_style('header', min(size * 0.92, 10), bold=True)
+        signature = _sheet_style('signature', max(min(size, 10.5), 9))
+
+        info_table = Table([[
+            Paragraph(
+                f"<b>Year:</b> {_pdf_text(self.session.year or 'N/A')}<br/><b>Discipline:</b> Law<br/>"
+                f"<b>Course No.:</b> {_pdf_text(self.subject.code)}<br/>"
+                f"<b>Course Title:</b> {_pdf_text(self.subject.name)}", info),
+            Paragraph(
+                f"<b>Term:</b> {_pdf_text(self.session.term)}<br/><b>School:</b> Law<br/>"
+                f"<b>CH:</b> {self.subject.credit:.1f}<br/><b>Session:</b> {_pdf_text(self.session.name)}", info),
+        ]], colWidths=[width * 0.68, width * 0.32])
+        info_table.setStyle(TableStyle([
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 0),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+        ]))
+
+        specific_headers = [f'{label}\n({mark})' for label, mark in _course_mark_columns(self.subject, self.session)]
+        headers = ['Student\nNo.'] + specific_headers + [
+            'Total\n(100)', 'Grade\nPoint', 'Grade\nLetter', 'Remarks']
+        data = [[Paragraph(h.replace('\n', '<br/>'), header) for h in headers]]
         for res in results:
-            row_data = [Paragraph(str(res.student_id), styles['TableCellCompact'])]
             marks_data = list(res)[6:]
-            for mark in marks_data:
-                row_data.append(Paragraph(_format_result_mark_for_display(mark), styles['TableCellCompact']))
             total_marks, grade_point, grade_letter = _resolve_course_result_display(res, marks_data)
-            total_marks_rounded = _round_result_mark(total_marks)
-            row_data.extend([
-                Paragraph(_format_result_mark_for_display(total_marks_rounded), styles['TableCellCompact']),
-                Paragraph(f"{grade_point:.2f}" if grade_point is not None else '', styles['TableCellCompact']),
-                Paragraph(grade_letter or '', styles['TableCellCompact']),
-                Paragraph(_pdf_remark_from_registration(self.remark_by_roll.get(res.student_id), res.is_retake), styles['TableCellCompact'])
+            data.append([
+                str(res.student_id),
+                *(_format_result_mark_for_display(mark) for mark in marks_data),
+                _format_result_mark_for_display(total_marks),
+                f"{grade_point:.2f}" if grade_point is not None else '',
+                grade_letter or '',
+                _pdf_remark_from_registration(self.remark_by_roll.get(res.student_id), res.is_retake),
             ])
-            data.append(row_data)
-        # Dynamic column widths, reduce by 10%
-        base_widths = [1.1*inch] + [0.8*inch]*len(specific_headers) + [0.7*inch, 0.7*inch, 0.7*inch, 0.8*inch]
-        col_widths = [w * 0.9 for w in base_widths]
-        table = Table(data, colWidths=col_widths, rowHeights=0.35*inch)
-        style = TableStyle([
+
+        mark_weights = [1.15] + [0.95] * (len(specific_headers) - 1) if len(specific_headers) == 4 \
+            else [1.25] * len(specific_headers)
+        weights = [1.35] + mark_weights + [0.8, 0.75, 0.75, 1.2]
+        table = Table(
+            data,
+            colWidths=[width * w / sum(weights) for w in weights],
+            rowHeights=[None] + [size * row_factor] * (len(data) - 1),
+            repeatRows=1,
+        )
+        table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.lightgrey),
-            ('TEXTCOLOR', (0, 0), (-1, 0), colors.black),
             ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, -1), 8),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 3),
-            ('TOPPADDING', (0, 0), (-1, 0), 3),
-            ('GRID', (0, 0), (-1, -1), 1, colors.black)
-        ])
-        table.setStyle(style)
-        elements.append(table)
-        elements.append(Spacer(1, 0.5*inch))  # Add more space before signature
-        
-        # Signature section (wider, with space)
-        signature_table = Table([
-            [Paragraph('-----------------------', styles['Center']), '', Paragraph('-----------------------', styles['Center']), '', Paragraph('-----------------------', styles['Center'])],
-            [
-                Paragraph('Signature of the First Tabulator<br/>Date:', styles['Center']), '',
-                Paragraph('Signature of the Chairman of the Examination Committee<br/>Date:', styles['Center']), '',
-                Paragraph('Signature of the Second Tabulator<br/>Date:', styles['Center'])
-            ]
-        ], colWidths=[2.2*inch, 0.7*inch, 2.2*inch, 0.7*inch, 2.2*inch])
-        signature_table.setStyle(TableStyle([
-            ('VALIGN', (0, 1), (0, 1), 'CENTER'),
-            ('ALIGN', (2, 1), (2, 1), 'CENTER'),
-            ('ALIGN', (4, 1), (4, 1), 'CENTER'),
-            ('FONTNAME', (0, 1), (4, 1), 'Helvetica'),
-            ('FONTSIZE', (0, 1), (4, 1), 8),
-            ('TOPPADDING', (0, 1), (4, 1), 10),
+            ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 1), (-1, -1), size),
+            ('LEADING', (0, 1), (-1, -1), size * 1.15),
+            ('LEFTPADDING', (0, 0), (-1, -1), 2),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 2),
+            ('TOPPADDING', (0, 1), (-1, -1), 0),
+            ('BOTTOMPADDING', (0, 1), (-1, -1), size * 0.15),
+            ('TOPPADDING', (0, 0), (-1, 0), 2),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 4),
+            ('GRID', (0, 0), (-1, -1), 0.8, colors.black),
         ]))
-        elements.append(signature_table)
-        
-        return elements
+        return [
+            Paragraph("Khulna University", _sheet_style('title', 18, bold=True)),
+            Paragraph("Course-wise Tabulation Sheet", _sheet_style('subtitle', 14, bold=True)),
+            Spacer(1, 6),
+            info_table,
+            Spacer(1, 7),
+            table,
+            KeepTogether([Spacer(1, _SIGNATURE_GAP), _signature_table(width, signature)]),
+        ]
 
 class StudentTabulationPDF(PDFGenerator):
     def __init__(self, buffer, student, session):
@@ -4352,139 +4762,98 @@ class StudentTabulationPDF(PDFGenerator):
         # (no aggressive margin reduction)
 
     def generate_elements(self, results, term_assessment):
-        from reportlab.platypus import Table, TableStyle, Paragraph, Spacer
-        from reportlab.lib import colors
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.enums import TA_CENTER, TA_LEFT
-        from reportlab.lib.units import inch
-        styles = getSampleStyleSheet()
-        _ensure_paragraph_style(styles, 'Bold', parent=styles['Normal'], fontName='Helvetica-Bold')
-        _ensure_paragraph_style(styles, 'TableCell', parent=styles['Normal'], fontSize=10, wordWrap='CJK', alignment=TA_LEFT)
-        _ensure_paragraph_style(styles, 'TableCellCenter', parent=styles['Normal'], fontSize=10, wordWrap='CJK', alignment=TA_CENTER)
-        _ensure_paragraph_style(styles, 'TableCellCompact', parent=styles['Normal'], fontSize=7, wordWrap='CJK', alignment=TA_LEFT, leading=8)
-        _ensure_paragraph_style(styles, 'TableCellCenterCompact', parent=styles['Normal'], fontSize=7, wordWrap='CJK', alignment=TA_CENTER, leading=8)
-        _ensure_paragraph_style(styles, 'InfoCompact', parent=styles['Normal'], fontSize=9, leading=10)
-        elements = []
+        """Use the largest font that keeps the whole sheet on one page."""
+        for size in _descending_sizes(13, 7):
+            for padding in (6, 4, 2):
+                elements = self._elements_for_size(results, term_assessment, size, padding)
+                if _fits_on_one_page(elements, self.doc):
+                    return elements
+        return self._elements_for_size(results, term_assessment, 9, 3)
 
-        # Title
-        elements.append(Paragraph("Khulna University", styles['Title']))
-        elements.append(Paragraph("Student-wise Tabulation Sheet", styles['Title']))
-        elements.append(Spacer(1, 0.08*inch))
+    def _elements_for_size(self, results, term_assessment, size, padding):
+        from reportlab.platypus import KeepTogether
 
-        # Two-column info table (compact)
-        info_data = [
-            [Paragraph('<b>Year:</b>', styles['InfoCompact']), str(self.session.year or self.student.year or 'N/A'),
-             Paragraph('<b>Term:</b>', styles['InfoCompact']), str(self.session.term)],
-            [Paragraph('<b>Student No.:</b>', styles['InfoCompact']), str(self.student.student_id),
-             Paragraph('<b>Name of Student:</b>', styles['InfoCompact']), str(self.student.name)],
-            [Paragraph('<b>Discipline:</b>', styles['InfoCompact']), str(self.student.discipline or 'Law'),
-             Paragraph('<b>Session:</b>', styles['InfoCompact']), str(self.session.name)],
-            [Paragraph('<b>School:</b>', styles['InfoCompact']), 'Law', '', '']
+        width = _frame_width(self.doc)
+        left = _sheet_style('left', size, alignment=TA_LEFT)
+        center = _sheet_style('center', size)
+        header = _sheet_style('header', size * 0.92, bold=True)
+
+        elements = [
+            Paragraph("Khulna University", _sheet_style('title', 20, bold=True)),
+            Paragraph("Student-wise Tabulation Sheet", _sheet_style('subtitle', 15, bold=True)),
+            Spacer(1, 8),
         ]
-        info_table = Table(info_data, colWidths=[0.9*inch, 1.7*inch, 0.9*inch, 1.7*inch])
+        info_table = Table([[
+            Paragraph(
+                f"<b>Year:</b> {_pdf_text(self.session.year or self.student.year or 'N/A')}<br/>"
+                f"<b>Student No.:</b> {_pdf_text(self.student.student_id)}<br/>"
+                f"<b>Discipline:</b> {_pdf_text(self.student.discipline or 'Law')}<br/>"
+                f"<b>School:</b> Law", left),
+            Paragraph(
+                f"<b>Term:</b> {_pdf_text(self.session.term)}<br/>"
+                f"<b>Name of Student:</b> {_pdf_text(self.student.name)}<br/>"
+                f"<b>Session:</b> {_pdf_text(self.session.name)}", left),
+        ]], colWidths=[width * 0.5, width * 0.5])
         info_table.setStyle(TableStyle([
-            ('FONTNAME', (0,0), (-1,-1), 'Helvetica'),
-            ('FONTSIZE', (0,0), (-1,-1), 9),
-            ('ALIGN', (0,0), (-1,-1), 'LEFT'),
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 1),
-            ('TOPPADDING', (0,0), (-1,-1), 1),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 0),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
         ]))
-        elements.append(info_table)
-        elements.append(Spacer(1, 0.08*inch))
+        elements += [info_table, Spacer(1, 8)]
 
         # If no results, show message and return
         if not results:
-            elements.append(Paragraph("No results found for this student.", styles['Normal']))
+            elements.append(Paragraph("No results found for this student.", left))
             return elements
 
-        # Results Table (compact)
-        headers = ['Course No.', 'Course Title', 'Registered Credit Hours', 'Letter Grade', 'Grade Point (GP)', 'Earned Credit Hours (CH)', 'Earned Credit Points (GP*CH)', 'Remarks']
-        data = [[Paragraph(h, styles['TableCellCenterCompact']) for h in headers]]
-        total_registered_credits = 0
-        total_earned_credits = 0
-        total_earned_credit_points = 0
+        def number(value):
+            # Always show 0 for GP, Earned CH, Earned Credit Points if missing
+            return Paragraph(str(value) if value is not None else '0', center)
+
+        headers = ['Course No.', 'Course Title', 'Registered Credit Hours', 'Letter Grade', 'Grade Point (GP)',
+                   'Earned Credit Hours (CH)', 'Earned Credit Points (GP*CH)', 'Remarks']
+        data = [[Paragraph(h, header) for h in headers]]
         for res in results:
-            # Always show 0 for GP, Earned CH, Earned Credit Points if missing/None
-            grade_point = res.get('grade_point', 0)
-            earned_credits = res.get('earned_credits', 0)
-            earned_credit_points = res.get('earned_credit_points', 0)
-            row = [
-                Paragraph(str(res.get('subject_code', '') or ''), styles['TableCellCompact']),
-                Paragraph(str(res.get('subject_name', '') or ''), styles['TableCellCompact']),
-                Paragraph(str(res.get('registered_credits', '') or ''), styles['TableCellCenterCompact']),
-                Paragraph(str(res.get('grade_letter', '') or ''), styles['TableCellCenterCompact']),
-                Paragraph(f"{grade_point}" if grade_point is not None else "0", styles['TableCellCenterCompact']),
-                Paragraph(f"{earned_credits}" if earned_credits is not None else "0", styles['TableCellCenterCompact']),
-                Paragraph(f"{earned_credit_points}" if earned_credit_points is not None else "0", styles['TableCellCenterCompact']),
-                Paragraph(str(res.get('remarks', '') or ''), styles['TableCellCenterCompact'])
-            ]
-            # If mark distribution fields exist, show them (even for F)
-            extra_fields = []
-            for key in ['attendance', 'continuous_assessment', 'part_a', 'part_b', 'sessional_report', 'sessional_viva', 'supervisor_assessment', 'proposal_presentation', 'project_report', 'defense']:
-                if key in res:
-                    val = res.get(key, None)
-                    extra_fields.append(Paragraph(_format_result_mark_for_display(val), styles['TableCellCenterCompact']))
-            if extra_fields:
-                row = row[:3] + extra_fields + row[3:]
-            data.append(row)
-            total_registered_credits += res['registered_credits'] if res['registered_credits'] else 0
-            total_earned_credits += res['earned_credits'] if res['earned_credits'] else 0
-            total_earned_credit_points += res['earned_credit_points'] if res['earned_credit_points'] else 0
-        # Total row
+            data.append([
+                Paragraph(_pdf_text(res.get('subject_code')), left),
+                Paragraph(_pdf_text(res.get('subject_name')), left),
+                Paragraph(_pdf_text(res.get('registered_credits')), center),
+                Paragraph(_pdf_text(res.get('grade_letter')), center),
+                number(res.get('grade_point', 0)),
+                number(res.get('earned_credits', 0)),
+                number(res.get('earned_credit_points', 0)),
+                Paragraph(_pdf_text(res.get('remarks')), center),
+            ])
         data.append([
             '', '',
-            Paragraph(f"Total = {total_registered_credits}", styles['TableCellCenterCompact']), '', '',
-            Paragraph(f"{total_earned_credits}", styles['TableCellCenterCompact']),
-            Paragraph(f"{total_earned_credit_points}", styles['TableCellCenterCompact']),
-            ''
+            Paragraph(f"<b>Total = {sum(res['registered_credits'] or 0 for res in results)}</b>", center), '', '',
+            Paragraph(f"<b>{sum(res['earned_credits'] or 0 for res in results)}</b>", center),
+            Paragraph(f"<b>{sum(res['earned_credit_points'] or 0 for res in results)}</b>", center),
+            '',
         ])
-        # Reduce column widths by 20% for compactness
-        base_widths = [1.5*inch, 2.5*inch, 1.1*inch, 1.1*inch, 1.2*inch, 1.3*inch, 1.5*inch, 1.1*inch]
-        col_widths = [w * 0.8 for w in base_widths]
-        table = Table(data, colWidths=col_widths)
-        style = TableStyle([
+        weights = [1.55, 2.9, 1.1, 0.75, 0.85, 1.1, 1.3, 0.95]
+        table = Table(data, colWidths=[width * w / sum(weights) for w in weights], repeatRows=1)
+        table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.lightgrey),
-            ('GRID', (0, 0), (-1, -1), 0.7, colors.black),
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('GRID', (0, 0), (-1, -1), 0.8, colors.black),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('ALIGN', (1, 1), (1, -1), 'LEFT'),
-            ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
-        ])
-        table.setStyle(style)
-        elements.append(table)
-        elements.append(Spacer(1, 0.08*inch))
-
-        # Term Assessment (compact)
-        elements.append(Paragraph('<b>Term Assessment</b>', styles['InfoCompact']))
-        elements.append(Paragraph(f"Total Earned Credit Hours in this Term (TCH) = {term_assessment['total_earned_credits']}", styles['InfoCompact']))
-        elements.append(Paragraph(f"Total Registered Credit Hours in this Term (RCH) = {term_assessment['total_registered_credits']}", styles['InfoCompact']))
-        elements.append(Paragraph(f"Total Earned Credit Points in this Term (TCP) = {term_assessment['total_earned_credit_points']}", styles['InfoCompact']))
-        elements.append(Paragraph(f"TGPA = TCP/TCH = {term_assessment['tgpa']:.2f}", styles['InfoCompact']))
-        elements.append(Spacer(1, 0.18*inch))
-
-        # Signature lines (compact, with spacing)
-        sig_col_width = 1.7*inch
-        spacer_col_width = 0.4*inch
-        sig_table = Table([
-            ['', '', '', '', ''],
-            [
-                Paragraph('Signature of the First Tabulator<br/>Date:', styles['TableCellCenterCompact']), '',
-                Paragraph('Signature of the Chairman of the Examination Committee<br/>Date:', styles['TableCellCenterCompact']), '',
-                Paragraph('Signature of the Second Tabulator<br/>Date:', styles['TableCellCenterCompact'])
-            ]
-        ], colWidths=[sig_col_width, spacer_col_width, sig_col_width, spacer_col_width, sig_col_width])
-        sig_table.setStyle(TableStyle([
-            ('ALIGN', (0, 1), (0, 1), 'CENTER'),
-            ('ALIGN', (2, 1), (2, 1), 'CENTER'),
-            ('ALIGN', (4, 1), (4, 1), 'CENTER'),
-            ('FONTNAME', (0, 1), (4, 1), 'Helvetica'),
-            ('FONTSIZE', (0, 1), (4, 1), 8),
-            ('TOPPADDING', (0, 1), (4, 1), 10),
+            ('LEFTPADDING', (0, 0), (-1, -1), 4),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+            ('TOPPADDING', (0, 0), (-1, -1), padding * 0.6),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), padding),
         ]))
-        elements.append(sig_table)
+        elements += [table, Spacer(1, 8)]
+
+        elements.append(KeepTogether([
+            Paragraph(
+                '<b>Term Assessment</b><br/>'
+                f"Total Earned Credit Hours in this Term (TCH) = {term_assessment['total_earned_credits']}<br/>"
+                f"Total Registered Credit Hours in this Term (RCH) = {term_assessment['total_registered_credits']}<br/>"
+                f"Total Earned Credit Points in this Term (TCP) = {term_assessment['total_earned_credit_points']}<br/>"
+                f"TGPA = TCP/TCH = {term_assessment['tgpa']:.2f}", left),
+            Spacer(1, _SIGNATURE_GAP),
+            _signature_table(width, _sheet_style('signature', max(min(size, 11), 9))),
+        ]))
         return elements
 
 @result_management_bp.route('/download/course_result/<int:session_id>/<int:subject_id>')
@@ -4729,149 +5098,124 @@ def download_student_result_docx(session_id, student_id):
     buffer.seek(0)
     return send_file(buffer, as_attachment=True, download_name=f'Student_{student.student_id}_Tabulation.docx', mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
 
+def _combined_pdf_bytes(sheets, title):
+    """Join (pdf, elements) sheets into one PDF; every sheet starts on a new page."""
+    from reportlab.platypus import PageBreak
+
+    story = []
+    for _pdf, elements in sheets:
+        if story:
+            story.append(PageBreak())
+        story.extend(elements)
+    pdf = sheets[0][0]
+    pdf.doc.title = title
+    return _build_pdf_document(pdf, story)
+
+def _bulk_result_response(session, sheets, skipped, label):
+    """Return all sheets as one PDF, or as a ZIP of separate PDFs with ?format=zip.
+
+    ``sheets`` holds (zip entry name, pdf, elements) in print order.
+    """
+    if not sheets:
+        flash(f'No {label.lower()} result PDFs could be generated for this session.', 'warning')
+        return redirect(url_for('result_management.view_results', session_id=session.id))
+
+    base_name = _sanitize_zip_entry_name(
+        f'All_{label}_Results_{session.name}_{session.year or ""}_{session.term or ""}'
+    ).replace(' ', '_')
+    try:
+        if request.args.get('format') == 'zip':
+            zip_buffer = BytesIO()
+            with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for entry_name, pdf, elements in sheets:
+                    zf.writestr(entry_name, _build_pdf_document(pdf, elements))
+            data, mimetype, filename = zip_buffer.getvalue(), 'application/zip', f'{base_name}.zip'
+        else:
+            data = _combined_pdf_bytes([(pdf, elements) for _name, pdf, elements in sheets], base_name)
+            mimetype, filename = 'application/pdf', f'{base_name}.pdf'
+    except Exception as exc:
+        current_app.logger.error(f'Failed to build bulk {label} results: {exc}', exc_info=True)
+        flash_exception(exc, 'Error generating the bulk download', 'error')
+        return redirect(url_for('result_management.view_results', session_id=session.id))
+
+    if skipped:
+        current_app.logger.warning('Bulk %s results left out: %s', label, ', '.join(skipped))
+        flash(f'Left out of the last bulk download (no results or an error): {", ".join(skipped)}', 'warning')
+
+    response = send_file(BytesIO(data), mimetype=mimetype, as_attachment=True, download_name=filename)
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
 @result_management_bp.route('/download/all_student_results/<int:session_id>')
 @login_required
 def download_all_student_results(session_id):
     session = _get_rsession_or_404(session_id)
     _prepare_result_students(session)
     students = _get_registered_students_for_session(session_id)
-    
+
     if not students:
         flash('No registered students in this session to generate results for.', 'warning')
         return redirect(url_for('result_management.view_results', session_id=session_id))
 
-    zip_buffer = BytesIO()
-    files_added = 0
-    failed_students = []
+    sheets = []
+    skipped = []
     used_entry_names = set()
-    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for student in students:
-            try:
-                _sync_student_marks_retake_grades(session, student)
-                results = _query_student_result_rows(session_id, student.id)
-                if not results:
-                    failed_students.append(student.student_id or str(student.id))
-                    continue
+    for student in students:
+        try:
+            _sync_student_marks_retake_grades(session, student)
+            results = _query_student_result_rows(session_id, student.id)
+            if not results:
+                skipped.append(student.student_id or str(student.id))
+                continue
+            processed_results, term_assessment = _process_student_result_rows(session, student, results)
+            pdf = StudentTabulationPDF(BytesIO(), student, session)
+            elements = pdf.generate_elements(processed_results, term_assessment)
+        except Exception as exc:
+            current_app.logger.error(
+                f'Failed to generate bulk student PDF for {student.student_id}: {exc}',
+                exc_info=True
+            )
+            skipped.append(student.student_id or str(student.id))
+            continue
+        entry_name = _student_result_zip_entry_name(student)
+        if entry_name in used_entry_names:
+            entry_name = _sanitize_zip_entry_name(f'Student_{student.id}_Tabulation.pdf')
+        used_entry_names.add(entry_name)
+        sheets.append((entry_name, pdf, elements))
 
-                processed_results, term_assessment = _process_student_result_rows(
-                    session, student, results
-                )
-                pdf_data = _build_student_result_pdf_bytes(
-                    student, session, processed_results, term_assessment
-                )
-                if not pdf_data or not pdf_data.startswith(b'%PDF'):
-                    current_app.logger.warning(
-                        f'Skipping invalid student PDF for {student.student_id}: missing PDF header'
-                    )
-                    failed_students.append(student.student_id or str(student.id))
-                    continue
-
-                entry_name = _student_result_zip_entry_name(student)
-                if entry_name in used_entry_names:
-                    entry_name = _sanitize_zip_entry_name(
-                        f'Student_{student.id}_Tabulation.pdf'
-                    )
-                used_entry_names.add(entry_name)
-                zf.writestr(entry_name, pdf_data)
-                files_added += 1
-            except Exception as exc:
-                current_app.logger.error(
-                    f'Failed to generate bulk student PDF for {student.student_id}: {exc}',
-                    exc_info=True
-                )
-                failed_students.append(student.student_id or str(student.id))
-
-    if files_added == 0:
-        flash('No student result PDFs could be generated for this session.', 'warning')
-        return redirect(url_for('result_management.view_results', session_id=session_id))
-
-    if failed_students:
-        current_app.logger.warning(
-            'Bulk student ZIP missing %s student(s): %s',
-            len(failed_students),
-            ', '.join(failed_students)
-        )
-
-    zip_buffer.seek(0)
-    zip_data = zip_buffer.getvalue()
-    filename = f'All_Student_Results_{session.name}.zip'
-    
-    response = Response(
-        zip_data,
-        mimetype='application/zip',
-        headers={
-            'Content-Disposition': f'attachment; filename="{filename}"; filename*=UTF-8\'\'{filename}',
-            'Content-Length': str(len(zip_data)),
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0',
-            'X-Content-Type-Options': 'nosniff',
-            'X-Frame-Options': 'DENY'
-        }
-    )
-    
-    return response
+    return _bulk_result_response(session, sheets, skipped, 'Student')
 
 @result_management_bp.route('/download/all_course_results/<int:session_id>')
 @login_required
 def download_all_course_results(session_id):
     session = _get_rsession_or_404(session_id)
     _prepare_result_students(session)
-    subjects = RSubject.query.filter_by(session_id=session_id).all()
+    subjects = RSubject.query.filter_by(session_id=session_id).order_by(RSubject.code).all()
 
     if not subjects:
         flash('No subjects in this session to generate results for.', 'warning')
         return redirect(url_for('result_management.view_results', session_id=session_id))
-        
-    zip_buffer = BytesIO()
-    files_added = 0
-    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for subject in subjects:
-            try:
-                _sync_subject_marks_retake_grades(session, subject)
-                results = _query_course_result_rows(session_id, subject)
-                if not results:
-                    continue
 
-                remark_by_roll = _remark_map_for_course_pdf(session, subject)
-                pdf_data = _build_course_result_pdf_bytes(
-                    subject, session, results, remark_by_roll=remark_by_roll
-                )
-                if not pdf_data.startswith(b'%PDF'):
-                    current_app.logger.warning(
-                        f'Skipping invalid course PDF for {subject.code}: missing PDF header'
-                    )
-                    continue
+    sheets = []
+    skipped = []
+    for subject in subjects:
+        try:
+            _sync_subject_marks_retake_grades(session, subject)
+            results = _query_course_result_rows(session_id, subject)
+            if not results:
+                skipped.append(subject.code)
+                continue
+            remark_by_roll = _remark_map_for_course_pdf(session, subject)
+            pdf = CourseTabulationPDF(BytesIO(), subject, session, remark_by_roll=remark_by_roll)
+            elements = pdf.generate_elements(results)
+        except Exception as exc:
+            current_app.logger.error(
+                f'Failed to generate bulk course PDF for {subject.code}: {exc}',
+                exc_info=True
+            )
+            skipped.append(subject.code)
+            continue
+        sheets.append((_sanitize_zip_entry_name(f'Course_{subject.code}_Result.pdf'), pdf, elements))
 
-                entry_name = _sanitize_zip_entry_name(f'Course_{subject.code}_Result.pdf')
-                zf.writestr(entry_name, pdf_data)
-                files_added += 1
-            except Exception as exc:
-                current_app.logger.error(
-                    f'Failed to generate bulk course PDF for {subject.code}: {exc}',
-                    exc_info=True
-                )
-
-    if files_added == 0:
-        flash('No course result PDFs could be generated for this session.', 'warning')
-        return redirect(url_for('result_management.view_results', session_id=session_id))
-
-    zip_buffer.seek(0)
-    zip_data = zip_buffer.getvalue()
-    filename = f'All_Course_Results_{session.name}.zip'
-    
-    response = Response(
-        zip_data,
-        mimetype='application/zip',
-        headers={
-            'Content-Disposition': f'attachment; filename="{filename}"; filename*=UTF-8\'\'{filename}',
-            'Content-Length': str(len(zip_data)),
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0',
-            'X-Content-Type-Options': 'nosniff',
-            'X-Frame-Options': 'DENY'
-        }
-    )
-    
-    return response
+    return _bulk_result_response(session, sheets, skipped, 'Course')

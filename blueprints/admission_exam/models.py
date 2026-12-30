@@ -338,6 +338,8 @@ class AdmissionWaitingList(db.Model):
     list_kind = db.Column(db.String(20), nullable=False, default='waiting')
     is_published = db.Column(db.Boolean, nullable=False, default=False)
     sort_order = db.Column(db.Integer, nullable=False, default=0)
+    # How the list is shown, published and printed: 'merit' (rank) or 'roll'.
+    display_order = db.Column(db.String(10), nullable=False, default='merit', server_default='merit')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     members = db.relationship(
@@ -358,6 +360,14 @@ class AdmissionWaitingList(db.Model):
     @property
     def kind_label(self):
         return MERIT_LIST_KIND_LABELS.get(self.kind_key, 'Waiting List')
+
+    @property
+    def order_key(self):
+        return 'roll' if (getattr(self, 'display_order', None) or '').strip().lower() == 'roll' else 'merit'
+
+    @property
+    def order_label(self):
+        return 'roll order' if self.order_key == 'roll' else 'merit order'
 
     def ordered_members(self):
         return (
@@ -542,3 +552,31 @@ class AdmissionWrittenSheet(db.Model):
         'AdmissionCycle',
         backref=db.backref('written_sheet', uselist=False, cascade='all, delete-orphan'),
     )
+
+
+class AdmissionQuestionExaminer(db.Model):
+    """A teacher invited to mark one question of the written exam, by code.
+
+    ``question_id`` is the question's id in AdmissionWrittenSheet.marks_data.
+    One active (invited or accepted) examiner per question; reassigning
+    cancels the previous invitation. The committee can always enter every mark.
+    """
+    __tablename__ = 'admission_question_examiner'
+    STATUSES = ('invited', 'accepted', 'declined', 'cancelled')
+    ACTIVE = ('invited', 'accepted')
+
+    id = db.Column(db.Integer, primary_key=True)
+    cycle_id = db.Column(db.Integer, db.ForeignKey('admission_cycle.id'), nullable=False, index=True)
+    question_id = db.Column(db.String(40), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    invited_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default='invited')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    responded_at = db.Column(db.DateTime, nullable=True)
+
+    cycle = db.relationship(
+        'AdmissionCycle',
+        backref=db.backref('question_examiners', lazy='dynamic', cascade='all, delete-orphan'),
+    )
+    user = db.relationship('User', foreign_keys=[user_id])
+    inviter = db.relationship('User', foreign_keys=[invited_by])

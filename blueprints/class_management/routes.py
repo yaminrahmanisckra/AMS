@@ -10895,7 +10895,13 @@ def inject_invites_count():
                 if filter_by_window_sessions:
                     split_q = filter_by_window_sessions(split_q, ClassSplitInvite.inviter_session_id, admin_override=False)
                 split_count = split_q.count()
-                out['pending_invites_count'] = count + exam_count + split_count
+                admission_count = 0
+                try:
+                    from blueprints.admission_exam.coding_routes import pending_examiner_invites_count
+                    admission_count = pending_examiner_invites_count(current_user)
+                except Exception:
+                    db.session.rollback()
+                out['pending_invites_count'] = count + exam_count + split_count + admission_count
                 unread_q = _teacher_question_threads_query(teacher.id, unread_only=True)
                 out['question_notification_count'] = unread_q.count()
                 recent = _teacher_question_threads_query(teacher.id, unread_only=False).limit(20).all()
@@ -11020,6 +11026,13 @@ def my_invitations():
     split_sessions_by_id = {s.id: s for s in query_for_window(Session).filter(Session.id.in_(split_sessions_ids)).all()} if split_sessions_ids else {}
     split_inviter_ids = {inv.inviter_teacher_id for inv in split_invites}
     split_inviter_by_id = {t.id: t for t in Teacher.query.filter(Teacher.id.in_(split_inviter_ids)).all()} if split_inviter_ids else {}
+    admission_invites = []
+    try:
+        from blueprints.admission_exam.coding_routes import examiner_invites_for_user
+        admission_invites = examiner_invites_for_user(current_user)
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Admission marking invitations could not be loaded')
     has_cancelled_invites = (
         any(inv.status == 'cancelled' for inv in invites)
         or any(inv.status == 'cancelled' for inv in exam_invites)
@@ -11039,6 +11052,7 @@ def my_invitations():
         split_inviter_by_id=split_inviter_by_id,
         course_scope_labels=COURSE_SCOPE_LABELS,
         has_cancelled_invites=has_cancelled_invites,
+        admission_invites=admission_invites,
     )
 
 

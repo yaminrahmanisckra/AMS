@@ -14,7 +14,7 @@
             </nav>
             <h3 class="fw-bold mb-0">{{ waiting_list.name }}</h3>
             <div class="small text-muted">
-                {{ waiting_list.kind_label }} · merit order · {{ members|length }} candidate(s)
+                {{ waiting_list.kind_label }} · {{ waiting_list.order_label }} · {{ members|length }} candidate(s)
                 {% if waiting_list.is_list_published %}
                 · <span class="badge bg-success">Published</span>
                 {% else %}
@@ -23,8 +23,24 @@
             </div>
         </div>
         <div class="d-flex flex-wrap gap-2">
+            <form method="POST" action="{{ url_for('admission_exam.waiting_list_order', cycle_id=cycle.id, list_id=waiting_list.id) }}"
+                  title="Order used on this page, the published list and every download">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="input-group input-group-sm">
+                    <label class="input-group-text" for="wl-order">Sort</label>
+                    <select class="form-select" id="wl-order" name="order" onchange="this.form.submit()">
+                        <option value="merit" {% if waiting_list.order_key == 'merit' %}selected{% endif %}>Merit order</option>
+                        <option value="roll" {% if waiting_list.order_key == 'roll' %}selected{% endif %}>Roll order</option>
+                    </select>
+                </div>
+            </form>
             <a href="{{ url_for('admission_exam.export_waiting_list_pdf', cycle_id=cycle.id, list_id=waiting_list.id) }}"
                class="btn btn-outline-primary btn-sm"><i class="fas fa-file-pdf me-1"></i>PDF</a>
+            {% if waiting_list.kind_key == 'viva' %}
+            <a href="{{ url_for('admission_exam.export_waiting_list_pdf', cycle_id=cycle.id, list_id=waiting_list.id, marks=1) }}"
+               class="btn btn-outline-primary btn-sm" title="Written marks, plus a blank column to write the viva marks">
+                <i class="fas fa-file-pdf me-1"></i>PDF with marks columns</a>
+            {% endif %}
             <a href="{{ url_for('admission_exam.export_waiting_list_xlsx', cycle_id=cycle.id, list_id=waiting_list.id) }}"
                class="btn btn-outline-success btn-sm"><i class="fas fa-file-excel me-1"></i>Excel</a>
             <a href="{{ url_for('admission_exam.export_waiting_list_docx', cycle_id=cycle.id, list_id=waiting_list.id) }}"
@@ -74,22 +90,31 @@
     </div>
 
     <div class="card shadow-sm mb-4">
-        <div class="card-header bg-light"><strong>Candidates on this list</strong></div>
+        <div class="card-header bg-light d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <strong>Candidates on this list</strong>
+            <form method="POST" action="{{ url_for('admission_exam.waiting_list_members', cycle_id=cycle.id, list_id=waiting_list.id) }}"
+                  onsubmit="return confirm('Set merit by marks, highest first? The current merit order will be replaced.');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" name="action" value="rank_by_marks" class="btn btn-sm btn-outline-primary">
+                    <i class="fas fa-sort-amount-down me-1"></i>Rank by {{ 'written marks' if waiting_list.kind_key == 'viva' else 'total marks' }}
+                </button>
+            </form>
+        </div>
         <div class="table-responsive">
             <table class="table table-sm align-middle mb-0">
                 <thead class="table-light">
                     <tr>
-                        <th style="width: 4rem;">Merit</th>
+                        <th style="width: 4rem;">{% if waiting_list.order_key == 'roll' %}SL{% else %}Merit{% endif %}</th>
                         <th>Roll</th>
                         <th>Application ID</th>
                         <th>Name</th>
-                        <th class="text-end">Reorder</th>
+                        <th class="text-end">{% if waiting_list.order_key == 'merit' %}Reorder{% else %}<span class="fw-normal small text-muted">Switch to merit order to reorder</span>{% endif %}</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for m in members %}
                     <tr>
-                        <td>{{ m.position }}</td>
+                        <td>{% if waiting_list.order_key == 'roll' %}{{ loop.index }}{% else %}{{ m.position }}{% endif %}</td>
                         <td class="fw-semibold">{{ m.candidate.roll_no or '—' }}</td>
                         <td>
                             <a href="{{ url_for('admission_exam.candidate_detail', candidate_id=m.candidate.id) }}">
@@ -101,12 +126,14 @@
                             <form method="POST" action="{{ url_for('admission_exam.waiting_list_members', cycle_id=cycle.id, list_id=waiting_list.id) }}" class="d-inline">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <input type="hidden" name="member_id" value="{{ m.id }}">
+                                {% if waiting_list.order_key == 'merit' %}
                                 <button type="submit" name="action" value="move_up" class="btn btn-sm btn-outline-secondary" title="Move up" {% if loop.first %}disabled{% endif %}>
                                     <i class="fas fa-arrow-up"></i>
                                 </button>
                                 <button type="submit" name="action" value="move_down" class="btn btn-sm btn-outline-secondary" title="Move down" {% if loop.last %}disabled{% endif %}>
                                     <i class="fas fa-arrow-down"></i>
                                 </button>
+                                {% endif %}
                                 <button type="submit" name="action" value="remove" class="btn btn-sm btn-outline-danger"
                                         onclick="return confirm('Remove this candidate from the waiting list?');">
                                     Remove
